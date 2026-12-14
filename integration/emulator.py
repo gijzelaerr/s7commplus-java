@@ -19,7 +19,8 @@ usage: emulator.py [--version 1|2|3] [--max-pdu N] [--tls] [--device S]
                    [--sessionkey FINGERPRINT] [--browse]
 
 With --browse the emulator also serves DB6 with typed variables and DB41, the
-type information captured from an S7-1500 (integration/fixtures), for browse.
+type information captured from an S7-1500 (integration/fixtures), for browse; its
+Bool arrays aBool and aBool2d also read and write by name.
 """
 
 import argparse
@@ -122,7 +123,14 @@ def register_browse_dbs(server: S7CommPlusServer) -> None:
     alltypes = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(alltypes)
     data = bytearray(alltypes.RAW_OFFSET) + bytearray(alltypes.RAW)
-    server.register_symbolic_db(41, data, 0x92000029, alltypes.EXPLORE_TYPE_INFO, {})
+    # Serve the Bool arrays (aBool, aBool2d) at the offsets TIA Portal shows, as
+    # s7commplus-python tests/test_s7_bool_array_emulator.py does.
+    symbols = {}
+    for name, (offset, start, access) in alltypes.TIA.items():
+        if start is not None:
+            byte, bit = (int(part) for part in offset.split("."))
+            symbols[tuple(int(part, 16) for part in access.split("."))] = ("Bool", byte, bit)
+    server.register_symbolic_db(41, data, 0x92000029, alltypes.EXPLORE_TYPE_INFO, symbols)
 
 
 def main() -> None:

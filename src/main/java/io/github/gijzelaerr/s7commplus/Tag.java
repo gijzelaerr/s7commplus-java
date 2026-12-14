@@ -62,4 +62,22 @@ public record Tag(
         }
         return lids;
     }
+
+    /**
+     * This tag's raw bytes as a Java value ({@link Values#decode}); bytes that are not a value
+     * of its type come back unchanged.
+     */
+    public Object decodeValue(byte[] raw) {
+        return Values.decode(softdatatype, raw);
+    }
+
+    /**
+     * A Java value as this tag's raw bytes ({@link Values#encode}), in the layout
+     * {@link Client#readTags} returns and {@link Client#writeTags} takes.
+     *
+     * @throws IllegalArgumentException if the value does not fit the tag
+     */
+    public byte[] encodeValue(Object value) {
+        return Values.encode(softdatatype, value, stringLength);
+    }
 }
