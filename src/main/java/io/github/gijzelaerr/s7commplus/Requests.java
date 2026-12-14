@@ -173,4 +173,112 @@ public final class Requests {
         return out.bytes(stripPaomString(serverSessionVersion)).u8(0).bytes(objectQualifier(0, protocolVersion)).u32(0)
                 .toByteArray();
     }
+
+    /**
+     * The SecurityKey struct (1800) of the SessionSetup: the public and session key ids and flags,
+     * and the encrypted blob (s7commplus {@code _encode_security_key_struct}).
+     */
+    public static byte[] securityKeyStruct(byte[] publicKeyId, int publicKeyFlags, byte[] sessionKeyId, int symmetricKeyFlags,
+            byte[] blob) {
+        return new ByteWriter().u8(0).u8(DataType.STRUCT).u32(Protocol.Ids.STRUCT_SECURITY_KEY)
+                .vlqU32(1801).u8(0).u8(DataType.UDINT).vlqU32(0)
+                .vlqU32(1802).u8(0).u8(DataType.USINT).u8(0)
+                .vlqU32(1803).bytes(keyDescriptor(publicKeyId, publicKeyFlags))
+                .vlqU32(1804).bytes(keyDescriptor(sessionKeyId, symmetricKeyFlags | 0x10000))
+                .vlqU32(1805).u8(0).u8(DataType.BLOB).u8(0).vlqU32(blob.length).bytes(blob)
+                .u8(0).toByteArray();
+    }
+
+    private static byte[] keyDescriptor(byte[] keyId, long flags) {
+        long id = 0;
+        for (int i = 7; i >= 0; i--) {
+            id = (id << 8) | (keyId[i] & 0xff);
+        }
+        return new ByteWriter().u8(0).u8(DataType.STRUCT).u32(Protocol.Ids.SECURITY_KEY_ID)
+                .vlqU32(1826).u8(0).u8(DataType.ULINT).vlqU64(id)
+                .vlqU32(1827).u8(0).u8(DataType.UDINT).vlqU32(flags)
+                .vlqU32(1828).u8(0).u8(DataType.UDINT).vlqU32(0)
+                .u8(0).toByteArray();
+    }
+
+    /**
+     * The SetVariable that activates a SessionKey session: address 323 = USINT 5, with the
+     * request's sequence number as key qualifier (s7commplus {@code _build_session_activate_payload}).
+     */
+    public static byte[] sessionActivatePayload(long sessionId, int sequence) {
+        return new ByteWriter().u32(sessionId).vlqU32(1).vlqU32(323).u8(0).u8(DataType.USINT).vlqU32(5)
+                .bytes(objectQualifier(sequence, Protocol.V1)).bytes(new byte[3]).toByteArray();
+    }
+
+    /**
+     * The GetVarSubstreamed that reads the V1 legitimation challenge (address 303): an S7-1200
+     * layout with the sequence number as key qualifier, else the general one
+     * (s7commplus {@code _build_v1_get_var_substreamed_payload}).
+     */
+    public static byte[] v1GetVarSubstreamedPayload(boolean s71200, long sessionId, long address, int sequence) {
+        if (s71200) {
+            return new ByteWriter().u32(sessionId).u8(0x20).u8(DataType.UDINT).vlqU32(1).vlqU32(address)
+                    .bytes(objectQualifier(sequence, Protocol.V1)).vlqU32(1).bytes(new byte[3]).toByteArray();
+        }
+        return getVarSubstreamedPayload(sessionId, address);
+    }
+
+    /** The SetVarSubstreamed that writes the V1 legitimation blob to address 1846 (s7commplus {@code _build_v1_legitimation_payload}). */
+    public static byte[] v1LegitimationPayload(long sessionId, byte[] blob) {
+        return new ByteWriter().u32(sessionId).u8(0x20).u8(4).u8(1).vlqU32(Protocol.Ids.LEGITIMATE)
+                .bytes(objectQualifier(1, Protocol.V1)).u8(0).u8(DataType.BLOB).u8(0).vlqU32(blob.length).bytes(blob)
+                .u32(0).toByteArray();
+    }
+
+    /**
+     * PLCSIM accepts the post-SessionKey legitimation only with a real PLC's values in elements
+     * 315..318 of the echoed ServerSessionVersion (s7commplus {@code _patch_plcsim_server_session_version}).
+     */
+    public static byte[] patchPlcsimSessionVersion(byte[] struct) {
+        if (struct.length < 2 || (struct[1] & 0xff) != DataType.STRUCT) {
+            return struct;
+        }
+        ByteWriter out = new ByteWriter();
+        int cursor = 0;
+        int offset = 6;
+        try {
+            while (offset < struct.length) {
+                Vlq.Decoded key = Vlq.decodeUInt32(struct, offset);
+                offset += key.consumed();
+                if (key.value() == 0 || offset + 2 > struct.length) {
+                    break;
+                }
+                int flags = struct[offset] & 0xff;
+                int datatype = struct[offset + 1] & 0xff;
+                int valueStart = offset + 2;
+                int end;
+                if ((flags & 0x10) == 0 && datatype == DataType.UDINT) {
+                    end = valueStart + Vlq.decodeUInt32(struct, valueStart).consumed();
+                } else if ((flags & 0x10) == 0
+                        && (datatype == DataType.WSTRING || datatype == DataType.BLOB || datatype == DataType.S7STRING)) {
+                    Vlq.Decoded length = Vlq.decodeUInt32(struct, valueStart);
+                    end = valueStart + length.consumed() + (int) length.value();
+                    if (end > struct.length) {
+                        break;
+                    }
+                } else {
+                    break;
+                }
+                byte[] replacement = null;
+                if (key.value() == 315 || key.value() == 316) {
+                    replacement = new byte[] {(byte) 0x84, 0x00};
+                } else if (key.value() == 317 || key.value() == 318) {
+                    replacement = new byte[] {(byte) 0x84, (byte) 0x81, (byte) 0x82, 0x40};
+                }
+                if (replacement != null) {
+                    out.bytes(java.util.Arrays.copyOfRange(struct, cursor, valueStart)).bytes(replacement);
+                    cursor = end;
+                }
+                offset = end;
+            }
+        } catch (DecodeException e) {
+            // keep what decoded
+        }
+        return out.bytes(java.util.Arrays.copyOfRange(struct, cursor, struct.length)).toByteArray();
+    }
 }

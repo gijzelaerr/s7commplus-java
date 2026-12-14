@@ -7,9 +7,12 @@ conformance corpus, the language-neutral cases generated from the Lean model.
 
 **Status:** in progress. The codecs (VLQ, PValues, object trees, type-information lists,
 subscription and alarm notifications, legitimation replies) pass every kind of the corpus.
-The client connects over plain S7CommPlus V1 and over TLS (V2), reads and writes data
-blocks (single and multi-item), lists data blocks and legitimates with a password (legacy
-and new, the new one on JDK 25 or later). Not yet: the V1 SessionKey handshake and V3,
+The client connects over plain S7CommPlus V1, over TLS (V2), and with the V1 SessionKey
+handshake that S7-1200 before FW V4.3 and S7-1500 before FW V2.9 require (V3 frames
+sealed with HMAC-SHA256, IntegrityIds, key renewal every 25 minutes, the post-handshake
+password legitimation, and probing of the bundled keys when a PLC advertises none). It
+reads and writes data blocks (single and multi-item), lists data blocks and legitimates
+TLS sessions with a password (legacy and new, the new one on JDK 25 or later). Not yet:
 symbolic access, subscriptions and alarms. It has been tested against the Python
 s7commplus emulator only, never a real PLC. Do not connect this to production equipment:
 test only against an isolated, non-safety-critical controller.
@@ -26,6 +29,7 @@ try (Client client = new Client()) {
 
 For TLS pass `new Connection.Options().tls(new TlsOptions().caCertificates(path))` to
 `connect`, and a password (and user name for a UMAC login) to `connect` or `authenticate`.
+Without TLS a password passed to `connect` is sent with the SessionKey legitimation.
 
 ## Build
 
@@ -66,5 +70,8 @@ available (it will use BouncyCastle's TLS provider). CI builds on Java 17 and 25
 
 ## Licence
 
-MIT. Code derived from Python s7commplus keeps its attribution; the V1 SessionKey
-code, when added, derives from HarpoS7 (MIT) and will carry its notice.
+MIT. Code derived from Python s7commplus keeps its attribution. The V1 SessionKey code
+(`io.github.gijzelaerr.s7commplus.sessionkey`) is ported from s7commplus, which ports it
+from [HarpoS7](https://github.com/bonk-dev/HarpoS7) (MIT); its notice is in
+`LICENSE-HarpoS7`. `integration/sessionkey_vectors.py` regenerates the known answers its
+tests check, from Python s7commplus.

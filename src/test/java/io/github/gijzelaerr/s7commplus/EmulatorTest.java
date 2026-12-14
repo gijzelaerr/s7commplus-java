@@ -25,6 +25,14 @@ import org.junit.jupiter.api.Test;
 class EmulatorTest {
     private static final String LEGACY_DEVICE = "1;6ES7 512-1DK01-0AB0 ;V2.9";
     private static final String NEW_DEVICE = "1;6ES7 512-1DK01-0AB0 ;V3.1";
+    /** The emulator's key2 for SessionKey sessions (integration/emulator.py). */
+    private static final byte[] KEY2 = new byte[24];
+
+    static {
+        for (int i = 0; i < KEY2.length; i++) {
+            KEY2[i] = (byte) (100 + i);
+        }
+    }
 
     /** A running emulator; closing it closes its stdin and waits for it to exit. */
     static final class Emulator implements AutoCloseable {
@@ -69,7 +77,7 @@ class EmulatorTest {
         }
 
         Client connect(String password, String username) throws IOException {
-            Connection.Options options = new Connection.Options().timeout(5000);
+            Connection.Options options = new Connection.Options().timeout(5000).sessionKeyKey2ForTesting(KEY2);
             if (certificate != null) {
                 options.tls(new TlsOptions().caCertificates(certificate));
             }
@@ -213,6 +221,55 @@ class EmulatorTest {
                     assertEquals(4L, client.protectionLevel());
                 }
             }
+        }
+    }
+
+    @Test
+    void sessionKeyS71200() throws Exception {
+        try (Emulator emulator = new Emulator("--sessionkey", "01:BD426B091F08731A"); Client client = emulator.connect()) {
+            assertTrue(client.connection().sessionKeyActive());
+            assertEquals("01:BD426B091F08731A", client.connection().sessionKeyFingerprint());
+            readAndWrite(client);
+            assertTrue(client.listDatablocks().size() >= 3);
+        }
+    }
+
+    @Test
+    void sessionKeyS71500WithFragments() throws Exception {
+        try (Emulator emulator = new Emulator("--sessionkey", "00:0448ACCBD5A0BFD2", "--max-pdu", "64");
+                Client client = emulator.connect()) {
+            assertTrue(client.connection().sessionKeyActive());
+            assertEquals(256, client.dbRead(3, 0, 256).length);
+            readAndWrite(client);
+            assertTrue(client.listDatablocks().size() >= 3);
+        }
+    }
+
+    @Test
+    void sessionKeyRenewal() throws Exception {
+        try (Emulator emulator = new Emulator("--sessionkey", "01:BD426B091F08731A"); Client client = emulator.connect()) {
+            client.connection().renewSessionKey();
+            readAndWrite(client);
+            client.connection().renewSessionKey();
+            readAndWrite(client);
+        }
+    }
+
+    @Test
+    void sessionKeyLegitimation() throws Exception {
+        try (Emulator emulator = new Emulator("--sessionkey", "01:BD426B091F08731A"); Client client = emulator.connect("secret", "")) {
+            assertTrue(client.connection().sessionKeyActive());
+            readAndWrite(client);
+        }
+    }
+
+    @Test
+    void unadvertisedS71500KeyIsProbed() throws Exception {
+        String[] arguments = {"--sessionkey", "00:181B7B0847D11694", "--advertise", "none", "--device", "1;6ES7 512-1SK01-0AB0 ;V1.8"};
+        try (Emulator emulator = new Emulator(arguments); Client client = emulator.connect()) {
+            assertTrue(client.connection().sessionKeyActive());
+            assertEquals("00:181B7B0847D11694", client.connection().sessionKeyFingerprint());
+            readAndWrite(client);
         }
     }
 }

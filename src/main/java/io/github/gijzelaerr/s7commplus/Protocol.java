@@ -101,6 +101,8 @@ public final class Protocol {
         public static final long SERVER_SESSION_REQUEST = 303;
         public static final long SERVER_SESSION_RESPONSE = 304;
         public static final long SESSION_SETUP_LEGITIMATION = 1830;
+        public static final long STRUCT_SECURITY_KEY = 1800;
+        public static final long SECURITY_KEY_ID = 1825;
         public static final long LEGITIMATE = 1846;
     }
 }

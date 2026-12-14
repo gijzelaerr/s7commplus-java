@@ -5,8 +5,16 @@ import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.List;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
 import java.util.logging.Level;
 import java.util.logging.Logger;
+import java.util.regex.Pattern;
+import io.github.gijzelaerr.s7commplus.sessionkey.FragmentHmac;
+import io.github.gijzelaerr.s7commplus.sessionkey.KeyFamily;
+import io.github.gijzelaerr.s7commplus.sessionkey.PublicKeys;
+import io.github.gijzelaerr.s7commplus.sessionkey.SessionKey;
 
 /**
  * An S7CommPlus session: session setup, request sequencing and reply matching, as s7commplus
@@ -16,6 +24,11 @@ import java.util.logging.Logger;
  * frame), then the SessionSetup that echoes the ServerSessionVersion (a V2 frame). Over TLS, data
  * requests use V2 frames and carry IntegrityIds; without TLS they use the frame version of the
  * CreateObject reply.
+ *
+ * <p>A V1 PLC without TLS that sends a SessionKey challenge (S7-1200 before FW V4.3, S7-1500
+ * before FW V2.9) gets a SecurityKey blob in the SessionSetup. Once it accepts it, every request
+ * travels in a V3 frame sealed with HMAC-SHA256 under the session key and carries an IntegrityId;
+ * a password is then sent with the V1 legitimation, and the key is renewed every 25 minutes.
  */
 public final class Connection implements AutoCloseable {
     private static final Logger LOG = Logger.getLogger(Connection.class.getName());
@@ -43,7 +56,19 @@ public final class Connection implements AutoCloseable {
     private int requestTimeout = 5000;
     private int exploreTimeout = 30000;
     private int lastResponseFunction;
-    private final Deque<FrameReader.Message> notifications = new ArrayDeque<>();
+    private byte[] lastRawPayload;
+    private final Deque<byte[]> notifications = new ArrayDeque<>();
+    private byte[] sessionKey;
+    private KeyFamily keyFamily = KeyFamily.S7_1500;
+    private byte[] keyPublicKey;
+    private String sessionKeyFingerprint;
+    private boolean preLegitimized;
+    private int activationKeyQualifier;
+    private ScheduledExecutorService renewal;
+    private byte[] testKey2;
+    private volatile IOException renewalFailure;
+    /** An S7-1500 order number in the device string (s7commplus {@code _S7_1500_ORDER_NUMBER}). */
+    private static final Pattern S7_1500_ORDER_NUMBER = Pattern.compile("(?:^|;)\\s*(?:6ES7|6AG1) 51\\d-");
 
     public Connection(String host, int port, IsoTcpTransport.ConnectionType connectionType) {
         this.host = host;
@@ -57,6 +82,10 @@ public final class Connection implements AutoCloseable {
         Integer requestTimeoutMillis;
         int exploreTimeoutMillis = 30000;
         TlsOptions tls;
+        String password = "";
+        String sessionKeyFingerprint;
+        byte[] sessionKeyKey2;
+        Long renewalIntervalMillis = 25L * 60 * 1000;
 
         public Options timeout(int millis) {
             timeoutMillis = millis;
@@ -78,6 +107,63 @@ public final class Connection implements AutoCloseable {
             tls = options;
             return this;
         }
+
+        /**
+         * The password a V1 SessionKey session (no TLS) legitimates with during the connect. A TLS
+         * session legitimates with {@link Connection#authenticate} instead.
+         */
+        public Options password(String value) {
+            password = value == null ? "" : value;
+            return this;
+        }
+
+        /**
+         * The bundled public key ({@code FF:HHHHHHHHHHHHHHHH}) to use for the SessionKey when the PLC
+         * advertises only its key family, or none.
+         */
+        public Options sessionKeyFingerprint(String fingerprint) {
+            sessionKeyFingerprint = fingerprint;
+            return this;
+        }
+
+        /** Milliseconds between SessionKey renewals (25 minutes); null disables them. */
+        public Options sessionKeyRenewal(Long millis) {
+            if (millis != null && millis <= 0) {
+                throw new IllegalArgumentException("renewal interval must be positive or null");
+            }
+            renewalIntervalMillis = millis;
+            return this;
+        }
+
+        /** A fixed key2 for the SessionKey blob, so a test emulator knows the session key. Tests only. */
+        public Options sessionKeyKey2ForTesting(byte[] key2) {
+            sessionKeyKey2 = key2 == null ? null : key2.clone();
+            return this;
+        }
+    }
+
+    /** The PLC advertised only its key family; a bundled key of it must be tried on a fresh session. */
+    public static final class FamilyOnlyFingerprintException extends S7CommPlusException {
+        private static final long serialVersionUID = 1L;
+        private final KeyFamily family;
+
+        FamilyOnlyFingerprintException(KeyFamily family) {
+            super(String.format("PLC advertised only its public-key family %02X", family.id));
+            this.family = family;
+        }
+
+        public KeyFamily family() {
+            return family;
+        }
+    }
+
+    /** The PLC refused the session with a SessionKey candidate key. */
+    public static final class CandidateRejectedException extends S7CommPlusException {
+        private static final long serialVersionUID = 1L;
+
+        CandidateRejectedException(String message, Throwable cause) {
+            super(message, cause);
+        }
     }
 
     public boolean connected() {
@@ -98,6 +184,21 @@ public final class Connection implements AutoCloseable {
 
     public boolean tlsActive() {
         return tlsActive;
+    }
+
+    /** Whether the session runs with a V1 SessionKey (V3 frames sealed with HMAC-SHA256). */
+    public boolean sessionKeyActive() {
+        return sessionKey != null;
+    }
+
+    /** The public key of the SessionKey in use ({@code FF:HHHHHHHHHHHHHHHH}), or null without one. */
+    public String sessionKeyFingerprint() {
+        return sessionKey == null ? null : sessionKeyFingerprint;
+    }
+
+    /** The SessionKey's key family, or null without a SessionKey. */
+    public KeyFamily sessionKeyFamily() {
+        return sessionKey == null ? null : keyFamily;
     }
 
     /** The effective protection level read after the setup, or null if the PLC reported none. */
@@ -153,6 +254,10 @@ public final class Connection implements AutoCloseable {
             }
             createSession();
             link.setTimeout(requestTimeout);
+            String override = resolveFingerprint(createObjectReply.publicKeyFingerprint(), options.sessionKeyFingerprint);
+            if (override == null && unadvertisedKeyFamily() != null) {
+                throw new FamilyOnlyFingerprintException(unadvertisedKeyFamily());
+            }
             if (tlsActive) {
                 protocolVersion = Protocol.V2;
             }
@@ -160,7 +265,20 @@ public final class Connection implements AutoCloseable {
                 throw new S7CommPlusException(
                         "PLC did not provide a usable ServerSessionVersion attribute; S7CommPlus session setup cannot continue");
             }
-            if (!setupSession()) {
+            testKey2 = options.sessionKeyKey2;
+            boolean accepted;
+            try {
+                accepted = setupSession(override, options.sessionKeyKey2);
+            } catch (IOException e) {
+                if (override != null) {
+                    throw new CandidateRejectedException("Session failed while trying SessionKey candidate " + override, e);
+                }
+                throw e;
+            }
+            if (!accepted) {
+                if (override != null) {
+                    throw new CandidateRejectedException("PLC rejected SessionKey candidate " + override, null);
+                }
                 throw new S7CommPlusException("S7CommPlus session setup was rejected by the PLC");
             }
             ready = true;
@@ -174,11 +292,80 @@ public final class Connection implements AutoCloseable {
             } else if (protocolVersion >= Protocol.V3 && !tlsActive) {
                 LOG.warning("PLC reports V3 protocol but TLS is not enabled. Connection may not work without TLS.");
             }
+            if (sessionKey != null) {
+                if (keyFamily != KeyFamily.S7_1200) {
+                    activateSession();
+                } else {
+                    LOG.fine("Skipping the address-323 session activation for an S7-1200 key");
+                }
+                boolean legitimate = !options.password.isEmpty() && !preLegitimized;
+                if (!options.password.isEmpty() && preLegitimized) {
+                    LOG.info("PLC reports the session as already legitimized; the password is not used");
+                }
+                if (legitimate) {
+                    v1Legitimation(options.password);
+                }
+                if (keyFamily == KeyFamily.S7_1200) {
+                    // An S7-1200 expects both counters one further on (only the read counter after a
+                    // password legitimation): s7commplus _skip_integrity_ids_after_legitimation.
+                    integrityIdRead = (integrityIdRead + 1) & 0xffffffffL;
+                    if (!legitimate) {
+                        integrityIdWrite = (integrityIdWrite + 1) & 0xffffffffL;
+                    }
+                }
+            }
             protectionLevel = readProtectionLevel();
+            if (!options.password.isEmpty() && preLegitimized && protectionLevel != null && protectionLevel > 1) {
+                LOG.warning("PLC reported the session as already legitimized, so the password was not sent, but it "
+                        + "restricts access (protection level " + protectionLevel + ")");
+            }
+            scheduleRenewal(options.renewalIntervalMillis);
         } catch (IOException | RuntimeException e) {
             close();
             throw e;
         }
+    }
+
+    /**
+     * The key candidate to use, given what the PLC advertised: null when it advertised a whole
+     * fingerprint (that wins), the override when it advertised none, and the override when it
+     * advertised only a family the override belongs to (s7commplus {@code _resolve_session_key_fingerprint}).
+     */
+    static String resolveFingerprint(String advertised, String override) throws S7CommPlusException {
+        if (advertised == null) {
+            return override;
+        }
+        if (advertised.contains(":")) {
+            return null;
+        }
+        KeyFamily family;
+        try {
+            family = PublicKeys.parseFamily(advertised);
+        } catch (IllegalArgumentException e) {
+            throw new S7CommPlusException(e.getMessage(), e);
+        }
+        if (override == null) {
+            throw new FamilyOnlyFingerprintException(family);
+        }
+        if (PublicKeys.parse(override).family() != family) {
+            throw new S7CommPlusException(String.format("SessionKey candidate %s does not belong to PLC family %02X", override,
+                    family.id));
+        }
+        return override;
+    }
+
+    /**
+     * The family to probe when the PLC sends a challenge but no key id: an S7-1500 (a CPU 1512SP
+     * F-1 PN on FW V1.8.4 does, and accepts the S7-1500 key TIA Portal sends; s7commplus
+     * {@code _unadvertised_key_family}).
+     */
+    private KeyFamily unadvertisedKeyFamily() {
+        if (tlsActive || createObjectReply.publicKeyFingerprint() != null || createObjectReply.sessionChallenge() == null
+                || serverSessionVersion == null) {
+            return null;
+        }
+        String device = Legitimation.sessionVersionString(serverSessionVersion);
+        return device != null && S7_1500_ORDER_NUMBER.matcher(device).find() ? KeyFamily.S7_1500 : null;
     }
 
     private int nextSequence() {
@@ -232,6 +419,8 @@ public final class Connection implements AutoCloseable {
         subscriptionContainerId = ids.size() > 1 ? ids.get(1) : 0;
         protocolVersion = reply.version();
         serverSessionVersion = createObjectReply.serverSessionVersion();
+        long createReturn = createObjectReply.returnValue();
+        preLegitimized = createReturn != 0 && ReturnValue.of(createReturn).code() == ReturnValue.SESSION_PRE_LEGITIMIZED;
         if (serverSessionVersion == null && ReturnValue.of(createObjectReply.returnValue()).failed()) {
             throw new S7CommPlusException("PLC refused the session: return value "
                     + ReturnValue.of(createObjectReply.returnValue()));
@@ -239,10 +428,50 @@ public final class Connection implements AutoCloseable {
         LOG.fine(() -> String.format("Session created: id=0x%08X version=V%d", sessionId, protocolVersion));
     }
 
-    private boolean setupSession() throws IOException {
+    /**
+     * The SessionKey handshake for this session, or null: only V1 sessions without TLS whose
+     * CreateObject reply carried a challenge, with a key to use (s7commplus {@code _try_session_key_auth}).
+     */
+    private SessionKey.Handshake sessionKeyHandshake(String override, byte[] key2) {
+        byte[] challenge = createObjectReply.sessionChallenge();
+        if (tlsActive || protocolVersion != Protocol.V1 || challenge == null) {
+            return null;
+        }
+        String fingerprint = override != null ? override : createObjectReply.publicKeyFingerprint();
+        if (fingerprint == null) {
+            return null;
+        }
+        if (PublicKeys.get(fingerprint) == null) {
+            LOG.info("SessionKey auth: no bundled public key for " + fingerprint);
+            return null;
+        }
+        SessionKey.Handshake handshake = SessionKey.authenticate(challenge, fingerprint, key2);
+        sessionKeyFingerprint = fingerprint;
+        keyPublicKey = handshake.publicKey();
+        keyFamily = handshake.family();
+        return handshake;
+    }
+
+    private static byte[] securityKey(SessionKey.Handshake handshake) {
+        return Requests.securityKeyStruct(SessionKey.keyId(handshake.publicKey()), SessionKey.publicKeyFlags(handshake.family()),
+                SessionKey.keyId(handshake.sessionKey()), SessionKey.symmetricKeyFlags(handshake.family()), handshake.blob());
+    }
+
+    private boolean setupSession(String override, byte[] key2) throws IOException {
+        SessionKey.Handshake handshake;
+        try {
+            handshake = sessionKeyHandshake(override, key2);
+        } catch (IllegalArgumentException e) {
+            LOG.warning("SessionKey auth failed: " + e.getMessage());
+            handshake = null;
+        }
+        byte[] version = serverSessionVersion;
+        if (handshake != null && handshake.family() == KeyFamily.PLCSIM) {
+            version = Requests.patchPlcsimSessionVersion(version);
+        }
         int seq = nextSequence();
         byte[] request = ByteWriter.concat(requestHeader(Protocol.Function.SET_MULTI_VARIABLES, seq, sessionId, 0x34),
-                Requests.sessionSetupPayload(sessionId, serverSessionVersion, protocolVersion, null));
+                Requests.sessionSetupPayload(sessionId, version, protocolVersion, handshake == null ? null : securityKey(handshake)));
         link.send(frame(Protocol.V2, request));
         byte[] payload = receiveReply(Protocol.Function.SET_MULTI_VARIABLES, seq);
         if (payload.length == 0) {
@@ -254,10 +483,153 @@ public final class Connection implements AutoCloseable {
                 LOG.warning("SetupSession: PLC returned " + ReturnValue.of(returnValue));
                 return false;
             }
-            return true;
         } catch (DecodeException e) {
             throw new S7CommPlusException("Malformed SetupSession response", e);
         }
+        if (handshake != null) {
+            sessionKey = handshake.sessionKey();
+            withIntegrityId = true;
+            integrityIdRead = 0;
+            integrityIdWrite = 0;
+            LOG.info("SecurityKey accepted by PLC, IntegrityId tracking enabled");
+        }
+        return true;
+    }
+
+    /** The address-323 SetVariable that activates a SessionKey session (not sent to an S7-1200). */
+    private void activateSession() throws IOException {
+        activationKeyQualifier = sequence;
+        sendRequest(Protocol.Function.SET_VARIABLE, Requests.sessionActivatePayload(sessionId, sequence), 3);
+        if (lastResponseFunction == Protocol.Function.ERROR) {
+            LOG.warning("Session activation answered with the generic error function");
+            return;
+        }
+        if (keyFamily == KeyFamily.S7_1500) {
+            // The next write-class IntegrityId follows the activation's key qualifier: TIA Portal and a
+            // WinCC panel activate with 4 and write with 5.
+            integrityIdWrite = (activationKeyQualifier + 1) & 0xffffffffL;
+        }
+    }
+
+    /**
+     * The password legitimation of a V1 SessionKey session: read the challenge (address 303),
+     * answer it with the blob for the key family (address 1846), as HarpoS7's proof of concept does.
+     */
+    private void v1Legitimation(String password) throws IOException {
+        boolean s71200 = keyFamily == KeyFamily.S7_1200;
+        byte[] reply = sendRequest(Protocol.Function.GET_VAR_SUBSTREAMED,
+                Requests.v1GetVarSubstreamedPayload(s71200, sessionId, Protocol.Ids.SERVER_SESSION_REQUEST, sequence), s71200 ? 3 : 4);
+        byte[] challenge;
+        try {
+            challenge = Legitimation.decodeChallenge(reply);
+        } catch (DecodeException e) {
+            throw new S7CommPlusException("Malformed GetVarSubStreamed response: " + e.getMessage(), e);
+        }
+        if (challenge.length != 20) {
+            throw new S7CommPlusException("Post-auth legitimation failed: expected a 20-byte challenge");
+        }
+        byte[] blob = SessionKey.legitimationBlob(challenge, keyPublicKey, keyFamily, sessionKey, password);
+        byte[] response = sendRequest(Protocol.Function.SET_VAR_SUBSTREAMED, Requests.v1LegitimationPayload(sessionId, blob), 4);
+        checkV1LegitimationReply(response, lastRawPayload);
+        LOG.info("Post-auth legitimation completed");
+    }
+
+    private static boolean legitimationRejectedCode(long code) {
+        return code == ReturnValue.SERVICE_SESSION_DELEGITIMATED || code == ReturnValue.SERVICE_SESSION_DELEGITIMATED_LEGACY;
+    }
+
+    /** s7commplus {@code _check_v1_legitimation_response}: the reply as received and with its leading IntegrityId removed. */
+    static void checkV1LegitimationReply(byte[] payload, byte[] rawPayload) throws S7CommPlusException {
+        Long payloadSigned = null;
+        long payloadValue = 0;
+        for (byte[] candidate : new byte[][] {rawPayload, payload}) {
+            if (candidate == null || candidate.length == 0) {
+                continue;
+            }
+            long value;
+            try {
+                value = Vlq.decodeUInt64(candidate, 0).value();
+            } catch (DecodeException e) {
+                continue;
+            }
+            if (candidate == payload) {
+                payloadSigned = value;
+                payloadValue = value;
+            }
+            ReturnValue decoded = ReturnValue.of(value);
+            if (decoded.source() == ReturnValue.SOURCE_OMS && decoded.generic() == ReturnValue.GENERIC_SESSION_DELEGITIMATED
+                    && legitimationRejectedCode(decoded.code())) {
+                throw new S7CommPlusException.AuthenticationException(
+                        String.format("Post-auth legitimation rejected by PLC (wrong password): return_value=0x%X", value));
+            }
+            if (value < 0) {
+                if (legitimationRejectedCode((short) value)) {
+                    throw new S7CommPlusException.AuthenticationException(
+                            String.format("Post-auth legitimation rejected by PLC (wrong password): return_value=0x%X", value));
+                }
+                throw new S7CommPlusException(String.format("Post-auth legitimation rejected by PLC: return_value=0x%X", value));
+            }
+        }
+        if (payloadSigned != null && legitimationRejectedCode(payloadSigned)) {
+            throw new S7CommPlusException.AuthenticationException(
+                    String.format("Post-auth legitimation rejected by PLC (wrong password): return_value=0x%X", payloadValue));
+        }
+    }
+
+    private void scheduleRenewal(Long intervalMillis) {
+        if (intervalMillis == null || sessionKey == null) {
+            return;
+        }
+        if (keyFamily != KeyFamily.S7_1200 && keyFamily != KeyFamily.S7_1500) {
+            LOG.info("Automatic SessionKey renewal is not sent for key family " + keyFamily
+                    + ", which refuses it; the PLC ends the session when the key expires, so reconnect before then");
+            return;
+        }
+        renewal = Executors.newSingleThreadScheduledExecutor(runnable -> {
+            Thread thread = new Thread(runnable, "s7commplus-sessionkey-renewal");
+            thread.setDaemon(true);
+            return thread;
+        });
+        renewal.scheduleWithFixedDelay(() -> {
+            try {
+                renewSessionKey();
+            } catch (IOException | RuntimeException e) {
+                renewalFailure = new S7CommPlusException("SessionKey renewal failed: " + e.getMessage(), e);
+                LOG.warning("SessionKey renewal failed: " + e.getMessage());
+                synchronized (this) {
+                    closeLink();
+                }
+                renewal.shutdown();
+            }
+        }, intervalMillis, intervalMillis, TimeUnit.MILLISECONDS);
+    }
+
+    /**
+     * Renews the SessionKey while the old one is active: read a fresh challenge, write a new
+     * SecurityKey to address 1830, switch keys once the PLC accepts it (s7commplus
+     * {@code _renew_session_key_locked}).
+     */
+    public synchronized void renewSessionKey() throws IOException {
+        if (sessionKey == null || keyPublicKey == null) {
+            throw new S7CommPlusException("Legacy SessionKey renewal prerequisites are unavailable");
+        }
+        byte[] reply = sendRequest(Protocol.Function.GET_VAR_SUBSTREAMED,
+                Requests.getVarSubstreamedPayload(sessionId, Protocol.Ids.SERVER_SESSION_REQUEST), 4);
+        byte[] challenge;
+        try {
+            challenge = Legitimation.decodeChallenge(reply);
+        } catch (DecodeException e) {
+            throw new S7CommPlusException("Malformed GetVarSubStreamed response: " + e.getMessage(), e);
+        }
+        if (challenge.length != 20) {
+            throw new S7CommPlusException("SessionKey renewal returned an unexpected " + challenge.length + "-byte challenge");
+        }
+        SessionKey.Handshake handshake = SessionKey.authenticate(challenge, sessionKeyFingerprint, testKey2);
+        byte[] answer = sendRequest(Protocol.Function.SET_VARIABLE,
+                Requests.setVariablePayload(sessionId, Protocol.Ids.SESSION_SETUP_LEGITIMATION, securityKey(handshake)), 4);
+        checkSetVariableReply(answer, false);
+        sessionKey = handshake.sessionKey();
+        LOG.info("Legacy SessionKey renewed");
     }
 
     private Long readProtectionLevel() throws IOException {
@@ -378,7 +750,16 @@ public final class Connection implements AutoCloseable {
     }
 
     private boolean usesIntegrityId() {
-        return withIntegrityId && protocolVersion >= Protocol.V2;
+        return withIntegrityId && (protocolVersion >= Protocol.V2 || sessionKey != null);
+    }
+
+    /** A request frame: V3 sealed with HMAC-SHA256 under the SessionKey, else the session's version. */
+    private byte[] requestFrame(byte[] request) {
+        if (sessionKey != null) {
+            byte[] digest = Crypto.hmacSha256(Arrays.copyOf(sessionKey, 24), request);
+            return frame(Protocol.V3, ByteWriter.concat(new byte[] {0x20}, digest, request));
+        }
+        return frame(protocolVersion, request);
     }
 
     /**
@@ -388,11 +769,14 @@ public final class Connection implements AutoCloseable {
      *     requests, 5 for EXPLORE
      */
     public synchronized byte[] sendRequest(int function, byte[] payload, int integrityTail) throws IOException {
+        if (renewalFailure != null) {
+            throw renewalFailure;
+        }
         if (!ready || link == null) {
             throw new S7CommPlusException("Not connected");
         }
         int seq = nextSequence();
-        int flags = Protocol.Function.usesFlags34(function) ? 0x34 : 0x36;
+        int flags = sessionKey != null || Protocol.Function.usesFlags34(function) ? 0x34 : 0x36;
         byte[] header = requestHeader(function, seq, sessionId, flags);
         byte[] body = payload;
         Boolean reads = null;
@@ -406,7 +790,7 @@ public final class Connection implements AutoCloseable {
                 body = ByteWriter.concat(id, payload);
             }
         }
-        link.send(frame(protocolVersion, ByteWriter.concat(header, body)));
+        link.send(requestFrame(ByteWriter.concat(header, body)));
         if (Boolean.TRUE.equals(reads)) {
             integrityIdRead = (integrityIdRead + 1) & 0xffffffffL;
         } else if (Boolean.FALSE.equals(reads)) {
@@ -425,8 +809,7 @@ public final class Connection implements AutoCloseable {
     private byte[] receiveReply(int function, int seq) throws IOException {
         int stale = 0;
         while (true) {
-            FrameReader.Message message = reader.read(null);
-            byte[] data = applicationData(message);
+            byte[] data = readMessage();
             if (data.length < 10) {
                 throw new S7CommPlusException("Response too short");
             }
@@ -435,7 +818,7 @@ public final class Connection implements AutoCloseable {
                 if (notifications.size() >= MAX_QUEUED_NOTIFICATIONS) {
                     notifications.removeFirst();
                 }
-                notifications.addLast(message);
+                notifications.addLast(data);
                 continue;
             }
             if (opcode != Protocol.OPCODE_RESPONSE && opcode != Protocol.OPCODE_RESPONSE2) {
@@ -459,7 +842,75 @@ public final class Connection implements AutoCloseable {
                 throw new S7CommPlusException("Response sequence mismatch: expected seq=" + seq + ", got seq=" + replySequence);
             }
             lastResponseFunction = replyFunction;
-            return Arrays.copyOfRange(data, 10, data.length);
+            return responsePayload(function, Arrays.copyOfRange(data, 10, data.length));
+        }
+    }
+
+    /**
+     * Reads the next message and returns its application data. In a SessionKey session every
+     * fragment must be a V3 frame whose HMAC checks out; a failure closes the session, whose stream
+     * can no longer be trusted.
+     */
+    private byte[] readMessage() throws IOException {
+        if (sessionKey == null) {
+            return applicationData(reader.read(null));
+        }
+        FragmentHmac verifier = new FragmentHmac(sessionKey);
+        try {
+            return reader.read((version, fragment) -> {
+                if (version != Protocol.V3) {
+                    throw new S7CommPlusException.IntegrityException(
+                            "Authenticated response used unauthenticated frame version V" + version + "; reconnect");
+                }
+                try {
+                    return verifier.verify(fragment);
+                } catch (FragmentHmac.IntegrityFailure e) {
+                    throw new S7CommPlusException.IntegrityException("S7CommPlus response integrity check failed: " + e.getMessage());
+                }
+            }).data();
+        } catch (S7CommPlusException.IntegrityException e) {
+            closeLink();
+            throw e;
+        }
+    }
+
+    /**
+     * Whether a SessionKey reply carries its IntegrityId after the body rather than before it
+     * (s7commplus {@code _integrity_id_follows_body}): every PLCSIM reply, GetVarSubstreamed on
+     * both real families, the S7-1500's write-class replies, and an S7-1200's CreateObject,
+     * SetMultiVariables and SetVariable replies.
+     */
+    static boolean integrityIdFollowsBody(KeyFamily family, int function) {
+        if (family == KeyFamily.PLCSIM) {
+            return true;
+        }
+        if (function == Protocol.Function.GET_VAR_SUBSTREAMED) {
+            return true;
+        }
+        if (family == KeyFamily.S7_1500) {
+            return function == Protocol.Function.SET_MULTI_VARIABLES || function == Protocol.Function.SET_VARIABLE
+                    || function == Protocol.Function.CREATE_OBJECT || function == Protocol.Function.DELETE_OBJECT;
+        }
+        return function == Protocol.Function.CREATE_OBJECT || function == Protocol.Function.SET_MULTI_VARIABLES
+                || function == Protocol.Function.SET_VARIABLE;
+    }
+
+    /**
+     * The reply payload the parsers read: in a SessionKey session without the IntegrityId that
+     * leads it, where it leads (s7commplus {@code _response_payload}). GetMultiVariables and
+     * EXPLORE replies keep it after the body, where the parsers ignore it.
+     */
+    private byte[] responsePayload(int function, byte[] payload) {
+        lastRawPayload = payload;
+        if (sessionKey == null || integrityIdFollowsBody(keyFamily, function)
+                || function == Protocol.Function.GET_MULTI_VARIABLES || function == Protocol.Function.EXPLORE
+                || payload.length <= 1) {
+            return payload;
+        }
+        try {
+            return Arrays.copyOfRange(payload, Vlq.decodeUInt32(payload, 0).consumed(), payload.length);
+        } catch (DecodeException e) {
+            return payload;
         }
     }
 
@@ -486,18 +937,17 @@ public final class Connection implements AutoCloseable {
             throw new S7CommPlusException("Not connected");
         }
         while (true) {
-            FrameReader.Message message = notifications.pollFirst();
-            if (message == null) {
+            byte[] data = notifications.pollFirst();
+            if (data == null) {
                 link.setTimeout(timeoutMillis);
                 try {
-                    message = reader.read(null);
+                    data = readMessage();
                 } finally {
                     if (link != null) {
                         link.setTimeout(requestTimeout);
                     }
                 }
             }
-            byte[] data = applicationData(message);
             if (data.length > 0 && (data[0] & 0xff) == Protocol.OPCODE_NOTIFICATION) {
                 return data;
             }
@@ -509,12 +959,16 @@ public final class Connection implements AutoCloseable {
     public synchronized void sendWithoutReply(int function, byte[] payload) throws IOException {
         int seq = nextSequence();
         byte[] header = requestHeader(function, seq, sessionId, 0x34);
-        link.send(frame(protocolVersion, ByteWriter.concat(header, payload)));
+        link.send(requestFrame(ByteWriter.concat(header, payload)));
     }
 
     /** Ends the session with a DeleteObject and closes the connection. */
     @Override
     public synchronized void close() {
+        if (renewal != null) {
+            renewal.shutdownNow();
+            renewal = null;
+        }
         if (link != null && ready && sessionId != 0) {
             try {
                 int seq = nextSequence();
@@ -541,5 +995,19 @@ public final class Connection implements AutoCloseable {
         integrityIdWrite = 0;
         omsSecret = null;
         notifications.clear();
+        sessionKey = null;
+        keyPublicKey = null;
+        keyFamily = KeyFamily.S7_1500;
+        sessionKeyFingerprint = null;
+        preLegitimized = false;
+        activationKeyQualifier = 0;
+    }
+
+    /** Drops the transport without a DeleteObject, after an integrity failure or a failed renewal. */
+    private void closeLink() {
+        if (link != null) {
+            link.close();
+        }
+        ready = false;
     }
 }

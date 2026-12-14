@@ -4,8 +4,19 @@ Prints the port on the first line and the PEM certificate path (or "-") on the
 second, then serves until stdin closes. DB1 holds the bytes 0..15, DB7 four zero
 bytes, DB3 256 bytes counting up modulo 256.
 
+With --sessionkey FINGERPRINT the emulator runs a V1 SessionKey session with
+the 20-byte challenge 00..13 and the session key derived from KEY2 (the client
+passes the same key2, see EmulatorTest), and writes the ServerSessionVersion
+struct id as a real CPU 1214C does (as lean-s7commplus integration/sessionkey_emulator.py).
+A renewal is accepted with the same key (the client draws key2 the same way
+again and the emulator sends the same challenge). --advertise replaces the
+fingerprint text CreateObject sends; with text that is no fingerprint, and an
+S7-1500 --device, the client must probe the bundled S7-1500 keys, as for a CPU
+1512SP F-1 PN on FW V1.8.4, which advertises no key.
+
 usage: emulator.py [--version 1|2|3] [--max-pdu N] [--tls] [--device S]
                    [--protection-level N] [--password P] [--username U]
+                   [--sessionkey FINGERPRINT]
 """
 
 import argparse
@@ -15,8 +26,44 @@ import os
 import sys
 import tempfile
 
-from s7commplus.protocol import ProtocolVersion
+import struct
+
+from s7commplus.protocol import DataType, ProtocolVersion
 from s7commplus.server import S7CommPlusServer
+from s7commplus.v1_session_key.key_derivation import derive_session_key
+from s7commplus.vlq import encode_uint32_vlq
+
+CHALLENGE = bytes(range(20))
+KEY2 = bytes(range(100, 124))
+
+
+class SessionKeyServer(S7CommPlusServer):
+    advertise: str | None = None
+    paom = b"1;6ES7 215-1AG40-0XB0 ;V4.2"
+
+    def _handle_create_object(self, seq_num: int, request_data: bytes) -> bytes:
+        response = super()._handle_create_object(seq_num, request_data)
+        if self.advertise is None or self._public_key_fingerprint is None:
+            return response
+        from s7commplus.codec import encode_typed_value
+
+        old = encode_typed_value(DataType.WSTRING, self._public_key_fingerprint)
+        return response.replace(old, encode_typed_value(DataType.WSTRING, self.advertise), 1)
+
+    def _build_server_session_version_struct(self) -> bytes:
+        paom = self.paom
+        return (
+            bytes([0x00, DataType.STRUCT])
+            + struct.pack(">I", 314)
+            + encode_uint32_vlq(315)
+            + bytes([0x00, DataType.UDINT])
+            + encode_uint32_vlq(ProtocolVersion.V1)
+            + encode_uint32_vlq(319)
+            + bytes([0x00, DataType.WSTRING])
+            + encode_uint32_vlq(len(paom))
+            + paom
+            + bytes([0x00])
+        )
 
 
 def certificate(directory: str) -> tuple[str, str]:
@@ -58,17 +105,30 @@ def main() -> None:
     parser.add_argument("--protection-level", type=int)
     parser.add_argument("--password")
     parser.add_argument("--username", default="")
+    parser.add_argument("--sessionkey")
+    parser.add_argument("--advertise", help="the fingerprint text CreateObject advertises, e.g. a bare family")
     args = parser.parse_args()
 
     options: dict[str, object] = {"protocol_version": ProtocolVersion(args.version), "max_response_pdu": args.max_pdu}
-    if args.device is not None:
+    if args.device is not None and args.sessionkey is None:
         options["device_string"] = args.device
     if args.protection_level is not None:
         options["protection_level"] = args.protection_level
     if args.password is not None:
         options["password"] = args.password
         options["username"] = args.username
-    server = S7CommPlusServer(**options)  # type: ignore[arg-type]
+    if args.sessionkey is not None:
+        options["public_key_fingerprint"] = args.sessionkey
+        options["session_challenge"] = CHALLENGE
+        options["session_key"] = derive_session_key(KEY2, CHALLENGE)
+        options["renewal_session_keys"] = [derive_session_key(KEY2, CHALLENGE)] * 8
+        keyed = SessionKeyServer(**options)  # type: ignore[arg-type]
+        keyed.advertise = args.advertise
+        if args.device is not None:
+            keyed.paom = args.device.encode()
+        server: S7CommPlusServer = keyed
+    else:
+        server = S7CommPlusServer(**options)  # type: ignore[arg-type]
     server.register_raw_db(1, bytearray(range(16)))
     server.register_raw_db(3, bytearray(i % 256 for i in range(256)))
     server.register_raw_db(7, bytearray(4))
