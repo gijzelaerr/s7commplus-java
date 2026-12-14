@@ -34,7 +34,7 @@ class ValuesTest {
             vectors = new String(in.readAllBytes(), StandardCharsets.UTF_8);
         }
         int count = 0;
-        for (String line : vectors.split("\n")) {
+        for (String line : vectors.split("\r?\n")) { // a Windows checkout may have CRLF line ends
             String[] f = line.split("\t", -1);
             int sdt = Integer.parseInt(f[0]);
             int length = Integer.parseInt(f[1]);
