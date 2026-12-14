@@ -228,11 +228,16 @@ class EmulatorTest {
 
     /** integration/browse.py's output: Python's browse() lines, then "--" and the read values. */
     private static List<String> pythonBrowse(int port, List<String> read) throws Exception {
+        return pythonBrowse(port, "--read", read);
+    }
+
+    /** integration/browse.py's output in a mode: --read (raw values) or --values (read_values). */
+    private static List<String> pythonBrowse(int port, String mode, List<String> names) throws Exception {
         List<String> command = new ArrayList<>(List.of(System.getenv().getOrDefault("S7COMMPLUS_PYTHON", "python3"),
                 Path.of("integration", "browse.py").toString(), Integer.toString(port)));
-        if (!read.isEmpty()) {
-            command.add("--read");
-            command.addAll(read);
+        if (!names.isEmpty()) {
+            command.add(mode);
+            command.addAll(names);
         }
         Process process = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT).start();
         List<String> lines = new ArrayList<>();
@@ -268,6 +273,72 @@ class EmulatorTest {
                 ourValues.add(value == null ? "-" : HexFormat.of().formatHex(value));
             }
             assertEquals(theirs.subList(separator + 1, theirs.size()), ourValues);
+        }
+    }
+
+    /** The values Python's read_values gives for names, in value_text.py's form. */
+    private static List<String> pythonValues(int port, List<String> names) throws Exception {
+        List<String> lines = pythonBrowse(port, "--values", names);
+        return lines.subList(lines.indexOf("--") + 1, lines.size());
+    }
+
+    private static List<String> texts(List<Object> values) {
+        List<String> out = new ArrayList<>();
+        for (Object value : values) {
+            out.add(ValueText.text(value));
+        }
+        return out;
+    }
+
+    @Test
+    void typedValuesMatchPython() throws Exception {
+        try (Emulator emulator = new Emulator("--browse"); Client client = emulator.connect()) {
+            // The emulator serves only some of DB41's members: take the top-level names whose
+            // leaves all read, and DB6 as a whole.
+            List<Tag> tags = client.browse();
+            List<String> leafNames = new ArrayList<>();
+            for (Tag tag : tags) {
+                leafNames.add(tag.name());
+            }
+            List<byte[]> raws = client.readTags(leafNames);
+            Map<String, Boolean> readable = new LinkedHashMap<>();
+            for (int i = 0; i < tags.size(); i++) {
+                String top = tags.get(i).name().replaceFirst("^([^.]+\\.[^.\\[]+).*$", "$1");
+                readable.merge(top, raws.get(i) != null, Boolean::logicalAnd);
+            }
+            List<String> names = new ArrayList<>(List.of("DB6"));
+            readable.forEach((name, ok) -> {
+                if (ok) {
+                    names.add(name);
+                }
+            });
+            assertTrue(names.contains("DB41.aBool2d") && names.contains("DB6.speed"), names.toString());
+            assertEquals(pythonValues(emulator.port, names), texts(client.readValues(names)));
+
+            Map<String, Object> writes = new LinkedHashMap<>();
+            writes.put("DB6.speed", -2.5);
+            writes.put("DB6.flag", true);
+            writes.put("DB6.name", "gr\u00fc\u00dfe");
+            writes.put("DB6.wide", "\u4e2d\u6587 text");
+            writes.put("DB6.big", new java.math.BigInteger("18446744073709551615"));
+            writes.put("DB6.count", -123);
+            writes.put("DB41.aBool2d", List.of(List.of(true, false, true, false, true), List.of(false, false, false, false, false),
+                    List.of(true, true, true, true, true)));
+            writes.put("DB41.aBool", Map.of(3, true, 9, true));
+            client.writeValues(writes);
+            List<String> written = new ArrayList<>(writes.keySet());
+            List<String> ours = texts(client.readValues(written));
+            assertEquals(pythonValues(emulator.port, written), ours);
+            assertEquals(List.of("f:c004000000000000", "true", "\"gr\\u00fc\\u00dfe\"", "\"\\u4e2d\\u6587 text\"",
+                    "18446744073709551615", "-123", "[[true,false,true,false,true],[false,false,false,false,false],"
+                            + "[true,true,true,true,true]]"), ours.subList(0, 7));
+            assertTrue(ours.get(7).matches("\\[(true|false),(true|false),(true|false),true,(true|false),(true|false),"
+                    + "(true|false),(true|false),(true|false),true\\]"), ours.get(7));
+
+            assertThrows(IllegalArgumentException.class, () -> client.writeValue("DB6.count", 40000));
+            assertThrows(IllegalArgumentException.class, () -> client.writeValue("DB41.aBool", List.of(true)));
+            assertThrows(S7CommPlusException.class, () -> client.readValue("DB6.missing"));
+            assertEquals(-123L, client.readValue("DB6.count"));
         }
     }
 

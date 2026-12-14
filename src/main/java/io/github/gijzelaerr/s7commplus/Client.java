@@ -490,6 +490,137 @@ public class Client implements AutoCloseable {
         return errors;
     }
 
+    /**
+     * The leaf tags inside the struct, UDT, DTL or array {@code name}, in catalog order (empty
+     * when {@code name} is a leaf or unknown), browsing first when there is no catalog yet.
+     */
+    public List<Tag> members(String name) throws IOException {
+        if (catalog == null || catalog.isEmpty()) {
+            browse();
+        }
+        List<Tag> members = new ArrayList<>();
+        for (Tag tag : catalog.values()) {
+            if (Values.isMember(name, tag.name())) {
+                members.add(tag);
+            }
+        }
+        return members;
+    }
+
+    /** A name's leaf tags: the tag itself, or the leaves of a struct or array. */
+    private record ValuePlan(String name, boolean leaf, List<Tag> tags) {}
+
+    private List<ValuePlan> planValues(Collection<String> names) throws IOException {
+        if (catalog == null || catalog.isEmpty()) {
+            browse();
+        }
+        List<ValuePlan> plans = new ArrayList<>();
+        for (String name : names) {
+            Tag tag = catalog.get(name);
+            if (tag != null) {
+                plans.add(new ValuePlan(name, true, List.of(tag)));
+                continue;
+            }
+            List<Tag> members = members(name);
+            if (members.isEmpty()) {
+                throw new S7CommPlusException("Unknown symbolic tag: " + name);
+            }
+            plans.add(new ValuePlan(name, false, members));
+        }
+        return plans;
+    }
+
+    /**
+     * Reads a tag, struct or array by name as a Java value (s7commplus {@code read_value}). A leaf
+     * gives its decoded value ({@link Values#decode}); a struct, UDT instance or array gives a
+     * {@code Map<String, Object>} or {@code List<Object>} built from all its leaves
+     * ({@link Values#assemble}), read as one batch; a DTL gives a {@link java.time.LocalDateTime}.
+     *
+     * @throws S7CommPlusException if the name is unknown or the PLC could not read a leaf
+     */
+    public Object readValue(String name) throws IOException {
+        return readValues(List.of(name)).get(0);
+    }
+
+    /** Reads several tags, structs or arrays as one batch of leaves; see {@link #readValue}. */
+    public List<Object> readValues(List<String> names) throws IOException {
+        List<ValuePlan> plans = planValues(names);
+        List<String> leaves = new ArrayList<>();
+        for (ValuePlan plan : plans) {
+            for (Tag tag : plan.tags()) {
+                leaves.add(tag.name());
+            }
+        }
+        List<byte[]> raws = readTags(leaves);
+        List<Object> out = new ArrayList<>();
+        int position = 0;
+        for (ValuePlan plan : plans) {
+            List<Map.Entry<String, Object>> decoded = new ArrayList<>();
+            for (Tag tag : plan.tags()) {
+                byte[] raw = raws.get(position++);
+                if (raw == null) {
+                    throw new S7CommPlusException("Symbolic read failed for " + tag.name());
+                }
+                decoded.add(Map.entry(tag.name(), tag.decodeValue(raw)));
+            }
+            out.add(plan.leaf() ? decoded.get(0).getValue() : Values.assemble(plan.name(), decoded));
+        }
+        return out;
+    }
+
+    /**
+     * Writes a Java value to a tag, struct or array by name (s7commplus {@code write_value}).
+     * Accepts what {@link #readValue} returns; a map for a struct may give only some members, a
+     * list for an array must give every element ({@link Values#split}). Every leaf is encoded
+     * before anything is sent, then the leaves go out as one {@link #writeTags} batch, which is
+     * split over several requests when large and is then not atomic.
+     *
+     * @throws IllegalArgumentException if the value does not fit; nothing is sent
+     * @throws S7CommPlusException if the name is unknown or the PLC refused a leaf
+     */
+    public void writeValue(String name, Object value) throws IOException {
+        Map<String, Object> one = new LinkedHashMap<>();
+        one.put(name, value);
+        writeValues(one);
+    }
+
+    /** Writes several tags, structs or arrays as one batch of leaves; see {@link #writeValue}. */
+    public void writeValues(Map<String, Object> values) throws IOException {
+        Map<String, byte[]> encoded = new LinkedHashMap<>();
+        for (ValuePlan plan : planValues(values.keySet())) {
+            Object value = values.get(plan.name());
+            Map<String, Tag> byName = new LinkedHashMap<>();
+            for (Tag tag : plan.tags()) {
+                byName.put(tag.name(), tag);
+            }
+            Map<String, Object> leafValues = new LinkedHashMap<>();
+            if (plan.leaf()) {
+                leafValues.put(plan.name(), value);
+            } else {
+                leafValues = Values.split(plan.name(), value, byName.keySet());
+            }
+            if (leafValues.isEmpty()) {
+                throw new IllegalArgumentException("Nothing to write for " + plan.name());
+            }
+            for (Map.Entry<String, Object> leaf : leafValues.entrySet()) {
+                if (encoded.containsKey(leaf.getKey())) {
+                    throw new IllegalArgumentException(leaf.getKey() + " is written twice");
+                }
+                try {
+                    encoded.put(leaf.getKey(), byName.get(leaf.getKey()).encodeValue(leaf.getValue()));
+                } catch (IllegalArgumentException e) {
+                    throw new IllegalArgumentException(leaf.getKey() + ": " + e.getMessage(), e);
+                }
+            }
+        }
+        Map<String, Long> errors = writeTags(encoded);
+        if (!errors.isEmpty()) {
+            Map.Entry<String, Long> first = errors.entrySet().iterator().next();
+            throw new S7CommPlusException(String.format(
+                    "Write of %s refused: return value 0x%016X", first.getKey(), first.getValue()));
+        }
+    }
+
     /** {@link #createSubscription(List, long, int, int, int)} with a 100 ms cycle, 10 credits, step 5, queue 100. */
     public long createSubscription(List<Subscriptions.Item> items) throws IOException {
         return createSubscription(items, 100, 10, 5, 100);
