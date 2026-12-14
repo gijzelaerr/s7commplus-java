@@ -81,6 +81,92 @@ public final class Requests {
         return new ByteWriter().u8(0).u8(DataType.BLOB).vlqU32(0).vlqU32(data.length).bytes(data).toByteArray();
     }
 
+    /**
+     * The address of a symbolic (LID) item: a data block's value or, below the data block area
+     * ({@code 0x8A0E0000}), a controller area's.
+     */
+    public static Address symbolicAddress(long accessArea, List<Long> lids, long symbolCrc) {
+        long subArea = accessArea >= Protocol.Ids.DB_ACCESS_AREA_BASE ? Protocol.Ids.DB_VALUE_ACTUAL
+                : Protocol.Ids.CONTROLLER_AREA_VALUE_ACTUAL;
+        return itemAddress(accessArea, subArea, lids, symbolCrc);
+    }
+
+    private static int fixedSize(int datatype) {
+        switch (datatype) {
+            case DataType.BOOL: case DataType.USINT: case DataType.BYTE: case DataType.SINT:
+                return 1;
+            case DataType.UINT: case DataType.WORD: case DataType.INT:
+                return 2;
+            case DataType.UDINT: case DataType.DWORD: case DataType.DINT: case DataType.REAL: case DataType.RID:
+            case DataType.AID:
+                return 4;
+            case DataType.ULINT: case DataType.LWORD: case DataType.LINT: case DataType.LREAL: case DataType.TIMESTAMP:
+            case DataType.TIMESPAN:
+                return 8;
+            default:
+                return -1;
+        }
+    }
+
+    private static long bigEndian(byte[] data) {
+        long value = 0;
+        for (byte b : data) {
+            value = value << 8 | (b & 0xff);
+        }
+        return value;
+    }
+
+    /**
+     * Already-serialized big-endian value bytes as a scalar PValue of {@code datatype}
+     * (s7commplus {@code codec.encode_pvalue_typed}).
+     *
+     * @throws IllegalArgumentException if the bytes do not fit the datatype
+     */
+    public static byte[] typedValue(int datatype, byte[] data) {
+        int size = fixedSize(datatype);
+        if (size >= 0 && data.length != size) {
+            throw new IllegalArgumentException("datatype " + datatype + " requires " + size + " encoded bytes, got " + data.length);
+        }
+        if (datatype == DataType.NULL && data.length != 0) {
+            throw new IllegalArgumentException("NULL requires an empty value");
+        }
+        ByteWriter out = new ByteWriter().u8(0).u8(datatype);
+        if (datatype == DataType.BLOB) {
+            out.vlqU32(0).vlqU32(data.length);
+        } else if (datatype == DataType.WSTRING || datatype == DataType.S7STRING) {
+            out.vlqU32(data.length);
+        }
+        switch (datatype) {
+            case DataType.UDINT: case DataType.AID:
+                out.vlqU32(bigEndian(data));
+                break;
+            case DataType.ULINT:
+                out.vlqU64(bigEndian(data));
+                break;
+            case DataType.DINT:
+                out.vlqI32((int) bigEndian(data));
+                break;
+            case DataType.LINT: case DataType.TIMESPAN:
+                out.vlqI64(bigEndian(data));
+                break;
+            default:
+                out.bytes(data);
+        }
+        return out.toByteArray();
+    }
+
+    /** Raw big-endian elements as an array PValue of fixed-size {@code element}. */
+    public static byte[] arrayValue(int element, byte[] data) {
+        int size = DataType.arrayElementSize(element);
+        if (size == 0) {
+            throw new IllegalArgumentException("arrays of datatype " + element + " are not supported for writing");
+        }
+        if (data.length % size != 0) {
+            throw new IllegalArgumentException("array data must be a multiple of " + size + " bytes, got " + data.length);
+        }
+        return new ByteWriter().u8(0x10).u8(element).vlqU32(data.length / size).bytes(data).toByteArray();
+    }
+
     /** An EXPLORE of an object's children with the given attributes (all when empty). */
     public static byte[] explorePayload(long exploreId, List<Long> attributes) {
         ByteWriter out = new ByteWriter().u32(exploreId).vlqU32(0).bytes(1, 1, 0, 0).vlqU32(attributes.size());

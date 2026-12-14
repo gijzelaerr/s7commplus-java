@@ -93,6 +93,7 @@ public final class Protocol {
         public static final long NATIVE_THE_S7_COUNTERS_RID = 83;
         public static final long NATIVE_THE_S7_TIMERS_RID = 84;
         public static final long NATIVE_THE_PLC_PROGRAM_RID = 3;
+        public static final long OBJECT_OMS_TYPE_INFO_CONTAINER = 537;
         public static final long NATIVE_THE_CPU_EXEC_UNIT_RID = 52;
 
         public static final long BLOCK_BLOCK_NUMBER = 0x9d9;
