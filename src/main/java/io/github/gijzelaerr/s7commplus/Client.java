@@ -25,6 +25,7 @@ import io.github.gijzelaerr.s7commplus.sessionkey.PublicKeys;
 public class Client implements AutoCloseable {
     /** The most items one GetMultiVariables or SetMultiVariables request carries (as s7commplus). */
     public static final int MAX_ITEMS_PER_REQUEST = 50;
+    private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(Client.class.getName());
 
     private Connection connection;
     private Map<String, Tag> catalog;
@@ -36,6 +37,25 @@ public class Client implements AutoCloseable {
     private final java.util.Deque<byte[]> alarmFrames = new java.util.ArrayDeque<>();
     private static final int MAX_QUEUED_ALARM_FRAMES = 100;
     private IsoTcpTransport.ConnectionType connectionType = IsoTcpTransport.ConnectionType.HMI;
+    // What the last connect() was given, for reconnect(); null before connect() and after close()
+    private ConnectParams params;
+    private int generation;
+    private final Object reconnectLock = new Object();
+    private volatile boolean autoReconnect;
+    private long autoReconnectMinIntervalNanos = 1_000_000_000L;
+    private long lastAutoReconnect;
+    private boolean autoReconnected;
+    // Reads with auto-reconnect in progress on this thread, so a read called from another
+    // (readTag -> readTags) leaves a drop to the outermost call
+    private final ThreadLocal<Integer> retryDepth = ThreadLocal.withInitial(() -> 0);
+
+    private record ConnectParams(String host, int port, Connection.Options options, String password, String username) {}
+
+    /** An operation that may be run once more on a fresh session. */
+    @FunctionalInterface
+    private interface Read<T> {
+        T run() throws IOException;
+    }
 
     /** The COTP identity to present (HMI by default). */
     public Client connectionType(IsoTcpTransport.ConnectionType type) {
@@ -54,6 +74,11 @@ public class Client implements AutoCloseable {
      */
     public void connect(String host, int port, Connection.Options options) throws IOException {
         close();
+        params = new ConnectParams(host, port, options, null, null);
+        openSession(host, port, options);
+    }
+
+    private void openSession(String host, int port, Connection.Options options) throws IOException {
         try {
             connection = open(host, port, options, null);
         } catch (Connection.FamilyOnlyFingerprintException e) {
@@ -103,9 +128,11 @@ public class Client implements AutoCloseable {
             } finally {
                 options.password(previous);
             }
+            params = new ConnectParams(host, port, options, password, username);
             return;
         }
         connect(host, port, options);
+        params = new ConnectParams(host, port, options, password, username);
         if (withPassword) {
             authenticate(password, username == null ? "" : username);
         }
@@ -131,10 +158,161 @@ public class Client implements AutoCloseable {
     }
 
     private Connection require() throws S7CommPlusException {
-        if (connection == null || !connection.connected()) {
+        if (connection == null && params == null) {
             throw new S7CommPlusException("Not connected");
         }
+        if (connection == null || !connection.connected()) {
+            // closed under us: by the peer, a reset or a timeout
+            throw new S7CommPlusException.ConnectionLostException("Connection lost");
+        }
         return connection;
+    }
+
+    /**
+     * Whether a read that finds the connection lost reconnects and runs once more (off by
+     * default). Writes are never retried, as a lost write may have been applied; nor is a read
+     * that timed out, but the next call finds the session closed and reconnects. While data or
+     * alarm subscriptions depend on the session, a read raises instead: call {@link #reconnect}
+     * and {@link #resubscribe}. Automatic reconnects are at least a second apart.
+     */
+    public Client autoReconnect(boolean enabled) {
+        autoReconnect = enabled;
+        return this;
+    }
+
+    public boolean autoReconnect() {
+        return autoReconnect;
+    }
+
+    /** The least time between two automatic reconnects (1 s by default). */
+    public Client autoReconnectMinInterval(java.time.Duration interval) {
+        autoReconnectMinIntervalNanos = interval.toNanos();
+        return this;
+    }
+
+    /** How many times the client rebuilt its session; a change means the session was replaced. */
+    public int connectionGeneration() {
+        return generation;
+    }
+
+    /**
+     * Replaces the session with a new one, with the parameters (and password) of the last
+     * connect. Live data subscriptions are remembered for {@link #resubscribe}; alarm
+     * subscriptions must be created again, and notifications from the gap are lost. A failed
+     * attempt keeps the parameters, so it can be repeated once the PLC is back.
+     *
+     * @throws S7CommPlusException if connect was never called or the client was closed
+     */
+    public void reconnect() throws IOException {
+        synchronized (reconnectLock) {
+            rebuildSession();
+        }
+    }
+
+    /** The caller holds the reconnect lock. */
+    private void rebuildSession() throws IOException {
+        ConnectParams p = params;
+        if (p == null) {
+            throw new S7CommPlusException("Not connected");
+        }
+        dropSession();
+        boolean withPassword = p.password() != null && !p.password().isEmpty();
+        if (p.options().tls == null) {
+            String previous = p.options().password;
+            p.options().password(withPassword ? p.password() : "");
+            try {
+                openSession(p.host(), p.port(), p.options());
+            } finally {
+                p.options().password(previous);
+            }
+        } else {
+            openSession(p.host(), p.port(), p.options());
+            if (withPassword) {
+                connection.authenticate(p.password(), p.username() == null ? "" : p.username());
+            }
+        }
+        generation++;
+    }
+
+    /** Recreates the data subscriptions lost with the previous session; see {@link Subscriptions.RestoreResult}. */
+    public Subscriptions.RestoreResult resubscribe() {
+        Map<Long, Long> restored = new LinkedHashMap<>();
+        Map<Long, Exception> failed = new LinkedHashMap<>();
+        for (Subscriptions.Spec spec : subscriptions.pendingRestore()) {
+            long id;
+            try {
+                id = createSubscription(spec.items(), spec.cycleMs(), spec.creditLimit(), spec.creditStep(), spec.queueSize());
+            } catch (IOException | RuntimeException e) {
+                LOG.warning(String.format("Could not restore subscription 0x%x: %s", spec.subscriptionId(), e.getMessage()));
+                failed.put(spec.subscriptionId(), e);
+                continue;
+            }
+            spec.callbacks().forEach(callback -> subscriptions.addCallback(id, callback));
+            subscriptions.markRestored(spec.subscriptionId());
+            restored.put(spec.subscriptionId(), id);
+        }
+        return new Subscriptions.RestoreResult(restored, failed);
+    }
+
+    /** The data subscriptions lost with the last session that {@link #resubscribe} would recreate. */
+    public List<Subscriptions.Spec> lostSubscriptions() {
+        return subscriptions.pendingRestore();
+    }
+
+    /** Stops remembering the subscriptions lost with the previous session. */
+    public void forgetLostSubscriptions() {
+        subscriptions.forgetPendingRestore();
+    }
+
+    private <T> T retrying(Read<T> read) throws IOException {
+        if (!autoReconnect || retryDepth.get() > 0) {
+            return read.run();
+        }
+        retryDepth.set(1);
+        try {
+            int started = generation;
+            try {
+                return read.run();
+            } catch (S7CommPlusException.ConnectionLostException e) {
+                if (!recover(started, e)) {
+                    throw e;
+                }
+            }
+            LOG.info("Retrying the read on the new session");
+            return read.run();
+        } finally {
+            retryDepth.set(0);
+        }
+    }
+
+    /** Whether to run a read again after it found the connection lost; reconnects if needed. */
+    private boolean recover(int started, S7CommPlusException.ConnectionLostException lost) throws IOException {
+        synchronized (reconnectLock) {
+            if (generation != started) {
+                return true; // another call rebuilt the session already
+            }
+            if (params == null) {
+                return false;
+            }
+            if (!subscriptions.isEmpty() || !subscriptions.pendingRestore().isEmpty() || !alarmSubscriptions.isEmpty()) {
+                throw new S7CommPlusException.ConnectionLostException("Connection lost while data or alarm subscriptions "
+                        + "depend on the session; auto-reconnect does not rebuild it silently. Call reconnect(), then "
+                        + "resubscribe() (or forgetLostSubscriptions()) and create alarm subscriptions again.", lost);
+            }
+            long now = System.nanoTime();
+            if (autoReconnected && now - lastAutoReconnect < autoReconnectMinIntervalNanos) {
+                LOG.fine("Connection lost; the last automatic reconnect was too recent to try again");
+                return false;
+            }
+            LOG.info("Connection lost (" + lost.getMessage() + "); reconnecting");
+            try {
+                rebuildSession();
+            } finally {
+                lastAutoReconnect = System.nanoTime();
+                autoReconnected = true;
+            }
+            return true;
+        }
     }
 
     /** One region of a data block. */
@@ -145,22 +323,26 @@ public class Client implements AutoCloseable {
 
     /** Reads bytes from a data block. */
     public byte[] dbRead(int db, long start, int size) throws IOException {
-        byte[] value = dbReadMulti(List.of(new DbRange(db, start, size))).get(0);
-        if (value == null) {
-            throw new S7CommPlusException("Read failed: PLC returned error for item");
-        }
-        return value;
+        return retrying(() -> {
+            byte[] value = dbReadMulti(List.of(new DbRange(db, start, size))).get(0);
+            if (value == null) {
+                throw new S7CommPlusException("Read failed: PLC returned error for item");
+            }
+            return value;
+        });
     }
 
     /** Reads several data block regions in one request; a region the PLC could not read is null. */
     public List<byte[]> dbReadMulti(List<DbRange> ranges) throws IOException {
-        Connection c = require();
-        List<Requests.Address> addresses = new ArrayList<>();
-        for (DbRange range : ranges) {
-            addresses.add(Requests.rangeAddress(Requests.dbArea(range.db()), Protocol.Ids.DB_VALUE_ACTUAL, range.start(), range.size()));
-        }
-        byte[] reply = c.sendRequest(Protocol.Function.GET_MULTI_VARIABLES, Requests.readPayload(addresses, c.qualifierVersion()), 4);
-        return Replies.readValues(reply, ranges.size());
+        return retrying(() -> {
+            Connection c = require();
+            List<Requests.Address> addresses = new ArrayList<>();
+            for (DbRange range : ranges) {
+                addresses.add(Requests.rangeAddress(Requests.dbArea(range.db()), Protocol.Ids.DB_VALUE_ACTUAL, range.start(), range.size()));
+            }
+            byte[] reply = c.sendRequest(Protocol.Function.GET_MULTI_VARIABLES, Requests.readPayload(addresses, c.qualifierVersion()), 4);
+            return Replies.readValues(reply, ranges.size());
+        });
     }
 
     /** Writes bytes to a data block. */
@@ -188,14 +370,16 @@ public class Client implements AutoCloseable {
      * (82) for markers, 80 inputs, 81 outputs, 83 counters, 84 timers.
      */
     public byte[] readArea(long areaRid, long start, int size) throws IOException {
-        Connection c = require();
-        Requests.Address address = Requests.rangeAddress(areaRid, Protocol.Ids.CONTROLLER_AREA_VALUE_ACTUAL, start, size);
-        byte[] reply = c.sendRequest(Protocol.Function.GET_MULTI_VARIABLES, Requests.readPayload(List.of(address), c.qualifierVersion()), 4);
-        byte[] value = Replies.readValues(reply, 1).get(0);
-        if (value == null) {
-            throw new S7CommPlusException("Area read failed");
-        }
-        return value;
+        return retrying(() -> {
+            Connection c = require();
+            Requests.Address address = Requests.rangeAddress(areaRid, Protocol.Ids.CONTROLLER_AREA_VALUE_ACTUAL, start, size);
+            byte[] reply = c.sendRequest(Protocol.Function.GET_MULTI_VARIABLES, Requests.readPayload(List.of(address), c.qualifierVersion()), 4);
+            byte[] value = Replies.readValues(reply, 1).get(0);
+            if (value == null) {
+                throw new S7CommPlusException("Area read failed");
+            }
+            return value;
+        });
     }
 
     /** Writes bytes to a controller area by its native RID. */
@@ -392,11 +576,13 @@ public class Client implements AutoCloseable {
      * native areas). Experimental, as in s7commplus.
      */
     public byte[] readSymbolic(long accessArea, List<Long> lids, long symbolCrc) throws IOException {
-        byte[] value = readSymbolicMulti(List.of(new SymbolicItem(accessArea, lids, symbolCrc))).get(0);
-        if (value == null) {
-            throw new S7CommPlusException("Symbolic read failed");
-        }
-        return value;
+        return retrying(() -> {
+            byte[] value = readSymbolicMulti(List.of(new SymbolicItem(accessArea, lids, symbolCrc))).get(0);
+            if (value == null) {
+                throw new S7CommPlusException("Symbolic read failed");
+            }
+            return value;
+        });
     }
 
     /**
@@ -404,18 +590,20 @@ public class Client implements AutoCloseable {
      * than {@link #MAX_ITEMS_PER_REQUEST} items go out in several requests, in order.
      */
     public List<byte[]> readSymbolicMulti(List<SymbolicItem> items) throws IOException {
-        Connection c = require();
-        List<byte[]> results = new ArrayList<>();
-        for (int start = 0; start < items.size(); start += MAX_ITEMS_PER_REQUEST) {
-            List<SymbolicItem> chunk = items.subList(start, Math.min(items.size(), start + MAX_ITEMS_PER_REQUEST));
-            List<Requests.Address> addresses = new ArrayList<>();
-            for (SymbolicItem item : chunk) {
-                addresses.add(Requests.symbolicAddress(item.accessArea(), item.lids(), item.symbolCrc()));
+        return retrying(() -> {
+            Connection c = require();
+            List<byte[]> results = new ArrayList<>();
+            for (int start = 0; start < items.size(); start += MAX_ITEMS_PER_REQUEST) {
+                List<SymbolicItem> chunk = items.subList(start, Math.min(items.size(), start + MAX_ITEMS_PER_REQUEST));
+                List<Requests.Address> addresses = new ArrayList<>();
+                for (SymbolicItem item : chunk) {
+                    addresses.add(Requests.symbolicAddress(item.accessArea(), item.lids(), item.symbolCrc()));
+                }
+                byte[] reply = c.sendRequest(Protocol.Function.GET_MULTI_VARIABLES, Requests.readPayload(addresses, c.qualifierVersion()), 4);
+                results.addAll(Replies.readValues(reply, chunk.size()));
             }
-            byte[] reply = c.sendRequest(Protocol.Function.GET_MULTI_VARIABLES, Requests.readPayload(addresses, c.qualifierVersion()), 4);
-            results.addAll(Replies.readValues(reply, chunk.size()));
-        }
-        return results;
+            return results;
+        });
     }
 
     /** Writes one variable by its LID path. */
@@ -467,32 +655,34 @@ public class Client implements AutoCloseable {
      * named reads and writes use. Experimental, as in s7commplus.
      */
     public List<Tag> browse() throws IOException {
-        List<TypeInfoTree.Node> roots = new ArrayList<>();
-        for (ProgramObject block : listDatablocks()) {
-            Long number = block.number();
-            if (number == null || number == 0 || block.rid() == 0) {
-                continue;
+        return retrying(() -> {
+            List<TypeInfoTree.Node> roots = new ArrayList<>();
+            for (ProgramObject block : listDatablocks()) {
+                Long number = block.number();
+                if (number == null || number == 0 || block.rid() == 0) {
+                    continue;
+                }
+                long typeInfoRid = typeInfoRid(block.rid());
+                if (typeInfoRid == 0) {
+                    continue; // load-memory-only data block
+                }
+                roots.add(TypeInfoTree.Node.root(block.name(), block.rid(), typeInfoRid));
             }
-            long typeInfoRid = typeInfoRid(block.rid());
-            if (typeInfoRid == 0) {
-                continue; // load-memory-only data block
+            for (TypeInfoTree.ProcessArea area : TypeInfoTree.PROCESS_AREAS) {
+                roots.add(TypeInfoTree.Node.root(area.name(), area.accessRid(), area.typeInfoRid()));
             }
-            roots.add(TypeInfoTree.Node.root(block.name(), block.rid(), typeInfoRid));
-        }
-        for (TypeInfoTree.ProcessArea area : TypeInfoTree.PROCESS_AREAS) {
-            roots.add(TypeInfoTree.Node.root(area.name(), area.accessRid(), area.typeInfoRid()));
-        }
-        byte[] reply = explore(Protocol.Ids.OBJECT_OMS_TYPE_INFO_CONTAINER, List.of());
-        TypeInfoTree.buildTree(roots, TypeInfoTree.extractTypeInfoObjects(reply));
-        List<Tag> tags = TypeInfoTree.flatten(roots);
-        Map<String, Tag> byName = new LinkedHashMap<>();
-        for (Tag tag : tags) {
-            if (byName.putIfAbsent(tag.name(), tag) != null) {
-                throw new S7CommPlusException("Duplicate symbolic tag name: " + tag.name());
+            byte[] reply = explore(Protocol.Ids.OBJECT_OMS_TYPE_INFO_CONTAINER, List.of());
+            TypeInfoTree.buildTree(roots, TypeInfoTree.extractTypeInfoObjects(reply));
+            List<Tag> tags = TypeInfoTree.flatten(roots);
+            Map<String, Tag> byName = new LinkedHashMap<>();
+            for (Tag tag : tags) {
+                if (byName.putIfAbsent(tag.name(), tag) != null) {
+                    throw new S7CommPlusException("Duplicate symbolic tag name: " + tag.name());
+                }
             }
-        }
-        catalog = byName;
-        return tags;
+            catalog = byName;
+            return tags;
+        });
     }
 
     /** A data block's type-info RID: its LID 1 (0 when it has no readable value). */
@@ -531,11 +721,13 @@ public class Client implements AutoCloseable {
 
     /** Reads one tag by name: its raw big-endian bytes. */
     public byte[] readTag(String name) throws IOException {
-        byte[] value = readTags(List.of(name)).get(0);
-        if (value == null) {
-            throw new S7CommPlusException("Symbolic read failed for " + name);
-        }
-        return value;
+        return retrying(() -> {
+            byte[] value = readTags(List.of(name)).get(0);
+            if (value == null) {
+                throw new S7CommPlusException("Symbolic read failed for " + name);
+            }
+            return value;
+        });
     }
 
     /**
@@ -543,11 +735,13 @@ public class Client implements AutoCloseable {
      * s7commplus (real CPUs reject the browsed CRC).
      */
     public List<byte[]> readTags(List<String> names) throws IOException {
-        List<SymbolicItem> items = new ArrayList<>();
-        for (Tag tag : resolveTags(names)) {
-            items.add(new SymbolicItem(tag.accessArea(), tag.lids(), 0));
-        }
-        return readSymbolicMulti(items);
+        return retrying(() -> {
+            List<SymbolicItem> items = new ArrayList<>();
+            for (Tag tag : resolveTags(names)) {
+                items.add(new SymbolicItem(tag.accessArea(), tag.lids(), 0));
+            }
+            return readSymbolicMulti(items);
+        });
     }
 
     /** Writes one tag by name; see {@link #writeTags}. */
@@ -644,33 +838,37 @@ public class Client implements AutoCloseable {
      * @throws S7CommPlusException if the name is unknown or the PLC could not read a leaf
      */
     public Object readValue(String name) throws IOException {
-        return readValues(List.of(name)).get(0);
+        return retrying(() -> {
+            return readValues(List.of(name)).get(0);
+        });
     }
 
     /** Reads several tags, structs or arrays as one batch of leaves; see {@link #readValue}. */
     public List<Object> readValues(List<String> names) throws IOException {
-        List<ValuePlan> plans = planValues(names);
-        List<String> leaves = new ArrayList<>();
-        for (ValuePlan plan : plans) {
-            for (Tag tag : plan.tags()) {
-                leaves.add(tag.name());
-            }
-        }
-        List<byte[]> raws = readTags(leaves);
-        List<Object> out = new ArrayList<>();
-        int position = 0;
-        for (ValuePlan plan : plans) {
-            List<Map.Entry<String, Object>> decoded = new ArrayList<>();
-            for (Tag tag : plan.tags()) {
-                byte[] raw = raws.get(position++);
-                if (raw == null) {
-                    throw new S7CommPlusException("Symbolic read failed for " + tag.name());
+        return retrying(() -> {
+            List<ValuePlan> plans = planValues(names);
+            List<String> leaves = new ArrayList<>();
+            for (ValuePlan plan : plans) {
+                for (Tag tag : plan.tags()) {
+                    leaves.add(tag.name());
                 }
-                decoded.add(Map.entry(tag.name(), tag.decodeValue(raw)));
             }
-            out.add(plan.leaf() ? decoded.get(0).getValue() : Values.assemble(plan.name(), decoded));
-        }
-        return out;
+            List<byte[]> raws = readTags(leaves);
+            List<Object> out = new ArrayList<>();
+            int position = 0;
+            for (ValuePlan plan : plans) {
+                List<Map.Entry<String, Object>> decoded = new ArrayList<>();
+                for (Tag tag : plan.tags()) {
+                    byte[] raw = raws.get(position++);
+                    if (raw == null) {
+                        throw new S7CommPlusException("Symbolic read failed for " + tag.name());
+                    }
+                    decoded.add(Map.entry(tag.name(), tag.decodeValue(raw)));
+                }
+                out.add(plan.leaf() ? decoded.get(0).getValue() : Values.assemble(plan.name(), decoded));
+            }
+            return out;
+        });
     }
 
     /**
@@ -764,7 +962,7 @@ public class Client implements AutoCloseable {
         subscriptionChangeCounter = subscriptionChangeCounter % 0xff + 1;
         subscriptionRelationId = (subscriptionRelationId + 1) & 0xffffffffL;
         long id = created.objectIds().get(0);
-        subscriptions.register(id, changeCounter, creditLimit, creditStep, queueSize);
+        subscriptions.register(id, items, cycleMs, changeCounter, creditLimit, creditStep, queueSize);
         return id;
     }
 
@@ -960,11 +1158,13 @@ public class Client implements AutoCloseable {
 
     /** "RUN", "STOP" or "UNKNOWN", from an EXPLORE of theCPUexecUnit. */
     public String getCpuState() throws IOException {
-        Connection c = require();
-        byte[] reply = c.sendRequest(Protocol.Function.EXPLORE,
-                Requests.explorePayload(Protocol.Ids.NATIVE_THE_CPU_EXEC_UNIT_RID, List.of()), 5);
-        Replies.checkReturnValue(reply, "CPU state read");
-        return PlcInfo.parseCpuState(reply);
+        return retrying(() -> {
+            Connection c = require();
+            byte[] reply = c.sendRequest(Protocol.Function.EXPLORE,
+                    Requests.explorePayload(Protocol.Ids.NATIVE_THE_CPU_EXEC_UNIT_RID, List.of()), 5);
+            Replies.checkReturnValue(reply, "CPU state read");
+            return PlcInfo.parseCpuState(reply);
+        });
     }
 
     /** An operating-state request as sent and answered, without judging the answer. */
@@ -1039,18 +1239,22 @@ public class Client implements AutoCloseable {
      * each, as TIA Portal's "Online &amp; diagnostics" does. A refused read leaves its fields null.
      */
     public PlcInfo.Identification readIdentification() throws IOException {
-        Connection c = require();
-        Map<Long, byte[]> replies = new LinkedHashMap<>();
-        for (Map.Entry<Long, byte[]> read : PlcInfo.identificationReads().entrySet()) {
-            replies.put(read.getKey(), c.sendRequest(Protocol.Function.GET_VAR_SUBSTREAMED, read.getValue(), 4));
-        }
-        return PlcInfo.identification(replies);
+        return retrying(() -> {
+            Connection c = require();
+            Map<Long, byte[]> replies = new LinkedHashMap<>();
+            for (Map.Entry<Long, byte[]> read : PlcInfo.identificationReads().entrySet()) {
+                replies.put(read.getKey(), c.sendRequest(Protocol.Function.GET_VAR_SUBSTREAMED, read.getValue(), 4));
+            }
+            return PlcInfo.identification(replies);
+        });
     }
 
     /** The PLC clock (UTC). */
     public java.time.Instant getPlcTime() throws IOException {
-        Connection c = require();
-        return PlcInfo.clockFromReply(c.sendRequest(Protocol.Function.GET_VAR_SUBSTREAMED, PlcInfo.clockReadPayload(), 4));
+        return retrying(() -> {
+            Connection c = require();
+            return PlcInfo.clockFromReply(c.sendRequest(Protocol.Function.GET_VAR_SUBSTREAMED, PlcInfo.clockReadPayload(), 4));
+        });
     }
 
     /** Sets the PLC clock, as TIA Portal's "Set time" does. */
@@ -1063,6 +1267,12 @@ public class Client implements AutoCloseable {
     /** Ends the session. */
     @Override
     public void close() {
+        params = null;
+        dropSession();
+    }
+
+    /** Ends the session, remembering its data subscriptions for {@link #resubscribe}. */
+    private void dropSession() {
         catalog = null;
         subscriptions.clear();
         alarmSubscriptions.clear();

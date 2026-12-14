@@ -64,4 +64,24 @@ class SubscriptionTest {
         registry.register(6, 4, 10, 5, 10);
         assertEquals(1, registry.diagnostics(6).queuedNotifications());
     }
+
+    @Test
+    void clearRemembersTheLiveSubscriptionsForResubscribe() {
+        Subscriptions.Registry registry = new Subscriptions.Registry();
+        Subscriptions.Item a = Subscriptions.Item.of("8A0E0007.A");
+        registry.register(5, List.of(a), 250, 1, 20, 7, 3);
+        registry.register(6, List.of(a), 100, 2, 10, 5, 10);
+        registry.unregister(6); // deleted ones are not restored
+        java.util.function.Consumer<Subscriptions.Notification> callback = n -> { };
+        registry.addCallback(5, callback);
+        registry.clear();
+        registry.clear(); // nothing live: keeps what the first clear remembered
+        assertEquals(List.of(new Subscriptions.Spec(5, List.of(a), 250, 20, 7, 3, List.of(callback))), registry.pendingRestore());
+        registry.markRestored(5);
+        assertEquals(List.of(), registry.pendingRestore());
+        registry.register(7, List.of(a), 100, 3, 10, 5, 10);
+        registry.clear();
+        registry.forgetPendingRestore();
+        assertEquals(List.of(), registry.pendingRestore());
+    }
 }

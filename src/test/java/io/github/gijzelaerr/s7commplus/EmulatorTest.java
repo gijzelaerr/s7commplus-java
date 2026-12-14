@@ -463,6 +463,86 @@ class EmulatorTest {
     }
 
     @Test
+    void autoReconnectRunsAReadOnceMoreOnAFreshSession() throws Exception {
+        try (Emulator emulator = new Emulator("--rst-after-read"); Client client = emulator.connect()) {
+            assertFalse(client.autoReconnect());
+            client.autoReconnect(true).autoReconnectMinInterval(java.time.Duration.ZERO);
+            byte[] expected = {0, 1, 2, 3};
+            // the emulator closes the connection after answering each read
+            for (int i = 0; i < 3; i++) {
+                assertArrayEquals(expected, client.dbRead(1, 0, 4));
+                assertEquals(i, client.connectionGeneration());
+            }
+            // a write is never replayed
+            assertThrows(S7CommPlusException.ConnectionLostException.class, () -> client.dbWrite(7, 0, new byte[] {1}));
+            assertEquals(2, client.connectionGeneration());
+            assertArrayEquals(expected, client.dbRead(1, 0, 4));
+            assertEquals(3, client.connectionGeneration());
+        }
+    }
+
+    @Test
+    void aLostConnectionIsRaisedWithoutAutoReconnect() throws Exception {
+        try (Emulator emulator = new Emulator("--rst-after-read"); Client client = emulator.connect()) {
+            assertArrayEquals(new byte[] {0, 1, 2, 3}, client.dbRead(1, 0, 4));
+            assertThrows(S7CommPlusException.ConnectionLostException.class, () -> client.dbRead(1, 0, 4));
+            assertThrows(S7CommPlusException.ConnectionLostException.class, () -> client.dbRead(1, 0, 4));
+            client.reconnect();
+            assertEquals(1, client.connectionGeneration());
+            assertArrayEquals(new byte[] {0, 1, 2, 3}, client.dbRead(1, 0, 4));
+        }
+        try (Client unconnected = new Client()) {
+            assertThrows(S7CommPlusException.class, unconnected::reconnect);
+        }
+    }
+
+    @Test
+    void autoReconnectMinIntervalHoldsBackASecondReconnect() throws Exception {
+        try (Emulator emulator = new Emulator("--rst-after-read"); Client client = emulator.connect()) {
+            client.autoReconnect(true).autoReconnectMinInterval(java.time.Duration.ofHours(1));
+            client.dbRead(1, 0, 4);
+            client.dbRead(1, 0, 4); // reconnects
+            assertEquals(1, client.connectionGeneration());
+            assertThrows(S7CommPlusException.ConnectionLostException.class, () -> client.dbRead(1, 0, 4));
+            assertEquals(1, client.connectionGeneration());
+        }
+    }
+
+    @Test
+    void reconnectAndResubscribe() throws Exception {
+        try (Emulator emulator = new Emulator("--browse"); Client client = emulator.connect()) {
+            long id = client.createSubscription(List.of(Subscriptions.Item.of(client.resolveTag("DB6.count"))), 50, 3, 2, 20);
+            List<byte[]> seen = new ArrayList<>();
+            client.addSubscriptionCallback(id, n -> seen.add(n.values().get(1L)));
+            client.receiveSubscriptionNotification(id, 5000);
+            client.writeTag("DB6.count", new byte[] {0, 5});
+            client.receiveSubscriptionNotification(id, 5000);
+
+            client.reconnect();
+            assertEquals(1, client.connectionGeneration());
+            assertEquals(List.of(id), client.lostSubscriptions().stream().map(Subscriptions.Spec::subscriptionId).toList());
+            assertEquals(50, client.lostSubscriptions().get(0).cycleMs());
+            // auto-reconnect stands down while lost subscriptions wait to be recreated
+            client.autoReconnect(true);
+
+            Subscriptions.RestoreResult result = client.resubscribe();
+            assertEquals(Map.of(), result.failed());
+            long restored = result.restored().get(id);
+            assertTrue(client.lostSubscriptions().isEmpty());
+            assertArrayEquals(new byte[] {0, 5}, client.receiveSubscriptionNotification(restored, 5000).values().get(1L));
+            client.writeTag("DB6.count", new byte[] {0, 6});
+            assertArrayEquals(new byte[] {0, 6}, client.receiveSubscriptionNotification(restored, 5000).values().get(1L));
+            // the callback followed the subscription to its new id
+            assertEquals(4, seen.size());
+            assertEquals(Map.of(), client.resubscribe().restored());
+
+            client.reconnect();
+            client.forgetLostSubscriptions();
+            assertTrue(client.lostSubscriptions().isEmpty());
+        }
+    }
+
+    @Test
     void subscriptionOnSessionKeySession() throws Exception {
         try (Emulator emulator = new Emulator("--sessionkey", "00:0448ACCBD5A0BFD2", "--browse");
                 Client client = emulator.connect()) {

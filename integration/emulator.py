@@ -16,11 +16,14 @@ S7-1500 --device, the client must probe the bundled S7-1500 keys, as for a CPU
 
 usage: emulator.py [--version 1|2|3] [--max-pdu N] [--tls] [--device S]
                    [--protection-level N] [--password P | --password-hex HEX] [--username U]
-                   [--sessionkey FINGERPRINT] [--browse] [--comments]
+                   [--sessionkey FINGERPRINT] [--browse] [--comments] [--rst-after-read]
 
 With --browse the emulator also serves DB6 with typed variables and DB41, the
 type information captured from an S7-1500 (integration/fixtures), for browse; its
 Bool arrays aBool and aBool2d also read and write by name.
+
+With --rst-after-read the emulator closes the connection after answering each
+GetMultiVariables, as some S7-1200 firmware does (for the auto-reconnect tests).
 
 With --comments the emulator also serves DB2 and the TIA comment documents of
 integration/comment_documents.py, for get_comments.
@@ -150,10 +153,13 @@ def main() -> None:
     parser.add_argument("--sessionkey")
     parser.add_argument("--browse", action="store_true")
     parser.add_argument("--comments", action="store_true")
+    parser.add_argument("--rst-after-read", action="store_true")
     parser.add_argument("--advertise", help="the fingerprint text CreateObject advertises, e.g. a bare family")
     args = parser.parse_args()
 
     options: dict[str, object] = {"protocol_version": ProtocolVersion(args.version), "max_response_pdu": args.max_pdu}
+    if args.rst_after_read:
+        options["rst_after_symbolic_read"] = True
     if args.device is not None and args.sessionkey is None:
         options["device_string"] = args.device
     if args.protection_level is not None:
