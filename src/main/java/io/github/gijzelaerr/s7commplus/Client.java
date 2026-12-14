@@ -31,6 +31,10 @@ public class Client implements AutoCloseable {
     private final Subscriptions.Registry subscriptions = new Subscriptions.Registry();
     private int subscriptionChangeCounter = 1;
     private long subscriptionRelationId = 0x7fffc001L;
+    private final java.util.Set<Long> alarmSubscriptions = new java.util.HashSet<>();
+    private final java.util.Set<Long> retiredAlarmSubscriptions = new java.util.HashSet<>();
+    private final java.util.Deque<byte[]> alarmFrames = new java.util.ArrayDeque<>();
+    private static final int MAX_QUEUED_ALARM_FRAMES = 100;
     private IsoTcpTransport.ConnectionType connectionType = IsoTcpTransport.ConnectionType.HMI;
 
     /** The COTP identity to present (HMI by default). */
@@ -557,7 +561,16 @@ public class Client implements AutoCloseable {
             if (remaining <= 0) {
                 throw new java.net.SocketTimeoutException("No subscription notification within " + timeoutMillis + " ms");
             }
-            Subscriptions.Notification notification = Subscriptions.parse(c.receiveNotification((int) remaining));
+            byte[] frame = c.receiveNotification((int) remaining);
+            long frameSubscription = Subscriptions.subscriptionId(frame);
+            if (alarmSubscriptions.contains(frameSubscription)) {
+                queueAlarmFrame(frame);
+                continue;
+            }
+            if (retiredAlarmSubscriptions.contains(frameSubscription) && !subscriptions.contains(frameSubscription)) {
+                continue; // a late frame of a deleted alarm subscription (the PLC reuses freed ids)
+            }
+            Subscriptions.Notification notification = Subscriptions.parse(frame);
             Integer credit = subscriptions.route(notification);
             if (credit == null) {
                 continue;
@@ -602,11 +615,121 @@ public class Client implements AutoCloseable {
         subscriptions.unregister(subscriptionId);
     }
 
+    private void queueAlarmFrame(byte[] frame) {
+        if (alarmFrames.size() >= MAX_QUEUED_ALARM_FRAMES) {
+            alarmFrames.removeFirst();
+        }
+        alarmFrames.addLast(frame);
+    }
+
+    /** {@link #createAlarmSubscription(Collection, Collection, int)} for every language and domain, 10 credits. */
+    public long createAlarmSubscription() throws IOException {
+        return createAlarmSubscription(null, null, 10);
+    }
+
+    /**
+     * Subscribes to the PLC's alarm events. On an S7-1200 the request leaves out the domain filter
+     * and the text attributes, which it refuses, so {@code languageIds} and {@code domains} must be
+     * null there.
+     *
+     * @param languageIds Windows LCIDs of the texts to send, or null for every configured language
+     * @param domains alarm domains to include, or null for all
+     * @param creditLimit notification credits (-1 unlimited, else 0 to 255)
+     * @return the subscription's object id
+     */
+    public long createAlarmSubscription(Collection<Long> languageIds, Collection<Integer> domains, int creditLimit)
+            throws IOException {
+        Connection c = require();
+        if (c.subscriptionContainerId() == 0) {
+            throw new S7CommPlusException("PLC did not provide a subscription container object");
+        }
+        boolean s71200Key = c.sessionKeyActive() && c.sessionKeyFamily() == io.github.gijzelaerr.s7commplus.sessionkey.KeyFamily.S7_1200;
+        byte[] version = c.serverSessionVersion();
+        String device = version == null ? null : Legitimation.sessionVersionString(version);
+        byte[] payload = Alarms.subscriptionRequest(c.subscriptionContainerId(), languageIds, domains, creditLimit,
+                Alarms.textsAndDomainFilter(s71200Key, device));
+        byte[] reply = c.sendRequest(Protocol.Function.CREATE_OBJECT, payload, payload.length - 11);
+        Subscriptions.Created created = Subscriptions.parseCreated(reply);
+        if (created.returnValue() != 0 || created.objectIds().isEmpty()) {
+            throw new S7CommPlusException(String.format("Alarm subscription failed: PLC returned 0x%x", created.returnValue()));
+        }
+        long id = created.objectIds().get(0);
+        alarmSubscriptions.add(id);
+        retiredAlarmSubscriptions.remove(id);
+        return id;
+    }
+
+    /** Deletes one alarm subscription; its queued and late notifications are dropped. */
+    public void deleteAlarmSubscription(long subscriptionId) throws IOException {
+        Connection c = require();
+        if (!alarmSubscriptions.contains(subscriptionId)) {
+            throw new IllegalArgumentException(String.format("Unknown alarm subscription 0x%x", subscriptionId));
+        }
+        c.sendRequest(Protocol.Function.DELETE_OBJECT, Subscriptions.deleteRequest(subscriptionId, c.qualifierVersion()), 4);
+        alarmSubscriptions.remove(subscriptionId);
+        retiredAlarmSubscriptions.add(subscriptionId);
+        alarmFrames.removeIf(frame -> {
+            try {
+                return Subscriptions.subscriptionId(frame) == subscriptionId;
+            } catch (S7CommPlusException e) {
+                return true;
+            }
+        });
+    }
+
+    /**
+     * Waits up to {@code timeoutMillis} for an alarm notification, routing data notifications that
+     * arrive first to their subscriptions.
+     *
+     * @param languageIds the languages whose texts to keep, or null for all
+     * @throws java.net.SocketTimeoutException when none arrives in time
+     */
+    public Alarms.Notification receiveAlarmNotification(Collection<Long> languageIds, int timeoutMillis) throws IOException {
+        Connection c = require();
+        long deadline = System.nanoTime() + timeoutMillis * 1_000_000L;
+        while (true) {
+            byte[] frame = alarmFrames.pollFirst();
+            if (frame == null) {
+                long remaining = (deadline - System.nanoTime()) / 1_000_000L;
+                if (remaining <= 0) {
+                    throw new java.net.SocketTimeoutException("No alarm notification within " + timeoutMillis + " ms");
+                }
+                frame = c.receiveNotification((int) remaining);
+            }
+            long frameSubscription = Subscriptions.subscriptionId(frame);
+            if (subscriptions.contains(frameSubscription)) {
+                Subscriptions.Notification notification = Subscriptions.parse(frame);
+                Integer credit = subscriptions.route(notification);
+                if (credit != null && credit > 0) {
+                    c.sendSubscriptionCredit(frameSubscription, credit);
+                }
+                continue;
+            }
+            if (retiredAlarmSubscriptions.contains(frameSubscription)) {
+                continue;
+            }
+            return Alarms.parseNotification(frame, languageIds);
+        }
+    }
+
+    /**
+     * The PLC's current alarms (a snapshot EXPLORE of the alarm subsystem; it does not need or
+     * consume a subscription), with texts in {@code languageIds} (all when null).
+     */
+    public List<Alarms.Alarm> readAlarms(Collection<Long> languageIds) throws IOException {
+        Connection c = require();
+        byte[] reply = c.sendRequest(Protocol.Function.EXPLORE, Alarms.exploreRequest(), 5);
+        return Alarms.parseExplore(reply, languageIds);
+    }
+
     /** Ends the session. */
     @Override
     public void close() {
         catalog = null;
         subscriptions.clear();
+        alarmSubscriptions.clear();
+        retiredAlarmSubscriptions.clear();
+        alarmFrames.clear();
         if (connection != null) {
             connection.close();
             connection = null;

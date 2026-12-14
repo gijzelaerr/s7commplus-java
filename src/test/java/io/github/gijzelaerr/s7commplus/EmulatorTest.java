@@ -344,6 +344,20 @@ class EmulatorTest {
     }
 
     @Test
+    void alarmsAgainstAnEmulatorWithoutAlarms() throws Exception {
+        // The emulator has no alarms and refuses alarm subscriptions (s7commplus server.py).
+        try (Emulator emulator = new Emulator("--browse"); Client client = emulator.connect()) {
+            assertEquals(List.of(), client.readAlarms(null));
+            S7CommPlusException e = assertThrows(S7CommPlusException.class, client::createAlarmSubscription);
+            assertTrue(e.getMessage().contains("Alarm subscription failed"), e.getMessage());
+            assertThrows(IllegalArgumentException.class, () -> client.deleteAlarmSubscription(1));
+            // The session goes on, data subscriptions included.
+            long id = client.subscribeTags(List.of("DB6.count"));
+            assertArrayEquals(new byte[2], client.receiveSubscriptionNotification(id, 5000).values().get(1L));
+        }
+    }
+
+    @Test
     void newLegitimation() throws Exception {
         Assumptions.assumeTrue(TlsLink.keyingMaterialExportSupported(), "this JDK cannot export TLS keying material");
         newLegitimation(null);
