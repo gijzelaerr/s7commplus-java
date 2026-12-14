@@ -3,6 +3,7 @@ package io.github.gijzelaerr.s7commplus;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.List;
+import io.github.gijzelaerr.s7commplus.sessionkey.PublicKeys;
 
 /**
  * An S7CommPlus client for S7-1200 and S7-1500 PLCs.
@@ -33,19 +34,65 @@ public class Client implements AutoCloseable {
         connect(host, port, new Connection.Options());
     }
 
-    /** Connects with the given options. */
+    /**
+     * Connects with the given options. When a V1 PLC advertises only its key family, each bundled
+     * key of that family is tried on a fresh session until the PLC accepts one.
+     */
     public void connect(String host, int port, Connection.Options options) throws IOException {
         close();
-        Connection fresh = new Connection(host, port, connectionType);
-        fresh.connect(options);
-        connection = fresh;
+        try {
+            connection = open(host, port, options, null);
+        } catch (Connection.FamilyOnlyFingerprintException e) {
+            List<String> candidates = PublicKeys.fingerprintsFor(e.family());
+            for (String candidate : candidates) {
+                try {
+                    connection = open(host, port, options, candidate);
+                    return;
+                } catch (Connection.CandidateRejectedException rejected) {
+                    // try the next key
+                }
+            }
+            throw new S7CommPlusException(String.format("PLC rejected all %d bundled SessionKey candidates for public-key family %02X",
+                    candidates.size(), e.family().id), e);
+        }
     }
 
-    /** Connects over TLS and legitimates with {@code password} when the PLC restricts access. */
+    private Connection open(String host, int port, Connection.Options options, String candidate) throws IOException {
+        Connection fresh = new Connection(host, port, connectionType);
+        String previous = options.sessionKeyFingerprint;
+        if (candidate != null) {
+            options.sessionKeyFingerprint(candidate);
+        }
+        try {
+            fresh.connect(options);
+        } finally {
+            options.sessionKeyFingerprint(previous);
+        }
+        return fresh;
+    }
+
+    /**
+     * Connects and legitimates with {@code password}: a TLS session afterwards with
+     * {@link #authenticate}, a V1 SessionKey session during the connect.
+     */
     public void connect(String host, int port, Connection.Options options, String password, String username)
             throws IOException {
+        boolean withPassword = password != null && !password.isEmpty();
+        if (options.tls == null) {
+            if (withPassword && username != null && !username.isEmpty()) {
+                throw new S7CommPlusException("A user name login requires TLS");
+            }
+            String previous = options.password;
+            options.password(withPassword ? password : "");
+            try {
+                connect(host, port, options);
+            } finally {
+                options.password(previous);
+            }
+            return;
+        }
         connect(host, port, options);
-        if (password != null && !password.isEmpty()) {
+        if (withPassword) {
             authenticate(password, username == null ? "" : username);
         }
     }

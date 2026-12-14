@@ -14,6 +14,15 @@ public record ReturnValue(long raw, boolean failed, int generic, int source, lon
     public static final int SERVICE_TOO_MANY_SESSIONS = -113;
     public static final int SERVICE_SESSION_DELEGITIMATED_LEGACY = -118;
     public static final int SERVICE_TLS_ONLY = -520;
+    public static final int SERVICE_LEGITIMATED_FOR_LEVEL1 = 33;
+    public static final int SERVICE_LEGITIMATED_FOR_LEVEL2 = 25;
+    public static final int SERVICE_LEGITIMATED_FOR_LEVEL3 = 26;
+    /** Error sources (bits 39..32). */
+    public static final int SOURCE_OMS = 0;
+    public static final int SOURCE_SECU = 24;
+    /** Generic categories (bits 46..40). */
+    public static final int GENERIC_ACCESS_DENIED = 3;
+    public static final int GENERIC_SESSION_DELEGITIMATED = 25;
 
     public static ReturnValue of(long raw) {
         int source = (int) ((raw >>> 32) & 0xff);
