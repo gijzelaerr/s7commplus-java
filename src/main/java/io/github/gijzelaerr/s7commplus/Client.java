@@ -23,8 +23,12 @@ import io.github.gijzelaerr.s7commplus.sessionkey.PublicKeys;
  * controller.
  */
 public class Client implements AutoCloseable {
-    /** The most items one GetMultiVariables or SetMultiVariables request carries (as s7commplus). */
+    /** The most items one GetMultiVariables or SetMultiVariables request carries by default (as s7commplus). */
     public static final int MAX_ITEMS_PER_REQUEST = 50;
+    /** The largest request frame a multi-item read or write, or a subscription, sends by default (as s7commplus). */
+    public static final int MAX_REQUEST_BYTES = 900;
+    private int maxItemsPerRequest = MAX_ITEMS_PER_REQUEST;
+    private int maxRequestBytes = MAX_REQUEST_BYTES;
     private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(Client.class.getName());
 
     private Connection connection;
@@ -161,6 +165,35 @@ public class Client implements AutoCloseable {
     /** The underlying session, for requests this class does not wrap. */
     public Connection connection() throws S7CommPlusException {
         return require();
+    }
+
+    /** Most items in one multi-item read or write request (50 by default; 0 or less: no cap). */
+    public Client maxItemsPerRequest(int items) {
+        maxItemsPerRequest = items;
+        return this;
+    }
+
+    public int maxItemsPerRequest() {
+        return maxItemsPerRequest;
+    }
+
+    /**
+     * Largest request frame a multi-item read or write, or a subscription, sends (900 by default;
+     * 0 or less disables the check). The frame runs from the S7CommPlus frame header to its
+     * trailer (see {@link Connection#requestFrameOverhead}). A larger batch is split; an item too
+     * large for one request raises {@link IllegalArgumentException} before anything is sent.
+     */
+    public Client maxRequestBytes(int bytes) {
+        maxRequestBytes = bytes;
+        return this;
+    }
+
+    public int maxRequestBytes() {
+        return maxRequestBytes;
+    }
+
+    private <T> List<RequestPlanner.Chunk<T>> plan(Connection c, List<T> items, java.util.function.Function<List<T>, byte[]> build) {
+        return RequestPlanner.plan(items, maxItemsPerRequest, maxRequestBytes, c.requestFrameOverhead(), build);
     }
 
     /** The ServerSession.Role bit that marks a secured session (TIA Portal captures; unverified on a live PLC). */
@@ -407,12 +440,19 @@ public class Client implements AutoCloseable {
     public List<byte[]> dbReadMulti(List<DbRange> ranges) throws IOException {
         return retrying(() -> {
             Connection c = require();
-            List<Requests.Address> addresses = new ArrayList<>();
-            for (DbRange range : ranges) {
-                addresses.add(Requests.rangeAddress(Requests.dbArea(range.db()), Protocol.Ids.DB_VALUE_ACTUAL, range.start(), range.size()));
+            List<byte[]> results = new ArrayList<>();
+            for (RequestPlanner.Chunk<DbRange> chunk : plan(c, ranges, part -> {
+                List<Requests.Address> addresses = new ArrayList<>();
+                for (DbRange range : part) {
+                    addresses.add(Requests.rangeAddress(Requests.dbArea(range.db()), Protocol.Ids.DB_VALUE_ACTUAL, range.start(),
+                            range.size()));
+                }
+                return Requests.readPayload(addresses, c.qualifierVersion());
+            })) {
+                byte[] reply = c.sendRequest(Protocol.Function.GET_MULTI_VARIABLES, chunk.payload(), 4);
+                results.addAll(Replies.readValues(reply, chunk.items().size()));
             }
-            byte[] reply = c.sendRequest(Protocol.Function.GET_MULTI_VARIABLES, Requests.readPayload(addresses, c.qualifierVersion()), 4);
-            return Replies.readValues(reply, ranges.size());
+            return results;
         });
     }
 
@@ -421,19 +461,39 @@ public class Client implements AutoCloseable {
         dbWriteMulti(List.of(new DbWrite(db, start, data)));
     }
 
-    /** Writes several data block regions in one request. */
+    /**
+     * Writes several data block regions, in as many requests as {@link #maxItemsPerRequest} and
+     * {@link #maxRequestBytes} need, in order (so not atomically).
+     *
+     * @throws S7CommPlusException.WriteInterruptedException if a failure stops the batch after its
+     *     first request
+     */
     public void dbWriteMulti(List<DbWrite> writes) throws IOException {
         Connection c = require();
-        List<Requests.Address> addresses = new ArrayList<>();
-        List<byte[]> values = new ArrayList<>();
-        for (DbWrite write : writes) {
-            addresses.add(Requests.rangeAddress(Requests.dbArea(write.db()), Protocol.Ids.DB_VALUE_ACTUAL, write.start(),
-                    write.data().length));
-            values.add(Requests.blobValue(write.data()));
+        List<RequestPlanner.Chunk<DbWrite>> chunks = plan(c, writes, part -> {
+            List<Requests.Address> addresses = new ArrayList<>();
+            List<byte[]> values = new ArrayList<>();
+            for (DbWrite write : part) {
+                addresses.add(Requests.rangeAddress(Requests.dbArea(write.db()), Protocol.Ids.DB_VALUE_ACTUAL, write.start(),
+                        write.data().length));
+                values.add(Requests.blobValue(write.data()));
+            }
+            return Requests.writePayload(addresses, values, c.qualifierVersion());
+        });
+        for (RequestPlanner.Chunk<DbWrite> chunk : chunks) {
+            try {
+                byte[] reply = c.sendRequest(Protocol.Function.SET_MULTI_VARIABLES, chunk.payload(), 4);
+                Replies.checkWrite(reply, chunk.items().size());
+            } catch (S7CommPlusException.ReturnValueException e) {
+                throw e; // the PLC answered: refused items, not an interruption
+            } catch (IOException e) {
+                if (chunk.start() == 0) {
+                    throw e;
+                }
+                throw new S7CommPlusException.WriteInterruptedException(Map.of(), chunk.start(), chunk.items().size(),
+                        writes.size(), e);
+            }
         }
-        byte[] reply = c.sendRequest(Protocol.Function.SET_MULTI_VARIABLES,
-                Requests.writePayload(addresses, values, c.qualifierVersion()), 4);
-        Replies.checkWrite(reply, writes.size());
     }
 
     /**
@@ -658,20 +718,21 @@ public class Client implements AutoCloseable {
 
     /**
      * Reads several variables by their LID paths; an item the PLC could not read is null. More
-     * than {@link #MAX_ITEMS_PER_REQUEST} items go out in several requests, in order.
+     * than fit one request ({@link #maxItemsPerRequest}, {@link #maxRequestBytes}) go out in several requests, in order.
      */
     public List<byte[]> readSymbolicMulti(List<SymbolicItem> items) throws IOException {
         return retrying(() -> {
             Connection c = require();
             List<byte[]> results = new ArrayList<>();
-            for (int start = 0; start < items.size(); start += MAX_ITEMS_PER_REQUEST) {
-                List<SymbolicItem> chunk = items.subList(start, Math.min(items.size(), start + MAX_ITEMS_PER_REQUEST));
+            for (RequestPlanner.Chunk<SymbolicItem> chunk : plan(c, items, part -> {
                 List<Requests.Address> addresses = new ArrayList<>();
-                for (SymbolicItem item : chunk) {
+                for (SymbolicItem item : part) {
                     addresses.add(Requests.symbolicAddress(item.accessArea(), item.lids(), item.symbolCrc()));
                 }
-                byte[] reply = c.sendRequest(Protocol.Function.GET_MULTI_VARIABLES, Requests.readPayload(addresses, c.qualifierVersion()), 4);
-                results.addAll(Replies.readValues(reply, chunk.size()));
+                return Requests.readPayload(addresses, c.qualifierVersion());
+            })) {
+                byte[] reply = c.sendRequest(Protocol.Function.GET_MULTI_VARIABLES, chunk.payload(), 4);
+                results.addAll(Replies.readValues(reply, chunk.items().size()));
             }
             return results;
         });
@@ -687,30 +748,41 @@ public class Client implements AutoCloseable {
 
     /**
      * Writes several variables by their LID paths and returns the error of each item the PLC
-     * refused, by its position (0-based). More than {@link #MAX_ITEMS_PER_REQUEST} items go out
+     * refused, by its position (0-based). More items than fit one request go out
      * in several requests, in order, so the batch is not atomic.
      *
      * @throws IllegalArgumentException if a value does not fit its datatype; nothing is sent
      */
     public Map<Long, Long> writeSymbolicMulti(List<SymbolicWrite> writes) throws IOException {
         Connection c = require();
-        List<byte[]> values = new ArrayList<>();
-        for (SymbolicWrite write : writes) {
-            values.add(write.value());
-        }
-        Map<Long, Long> errors = new LinkedHashMap<>();
-        for (int start = 0; start < writes.size(); start += MAX_ITEMS_PER_REQUEST) {
-            int end = Math.min(writes.size(), start + MAX_ITEMS_PER_REQUEST);
+        List<RequestPlanner.Chunk<SymbolicWrite>> chunks = plan(c, writes, part -> {
             List<Requests.Address> addresses = new ArrayList<>();
-            for (SymbolicWrite write : writes.subList(start, end)) {
+            List<byte[]> values = new ArrayList<>();
+            for (SymbolicWrite write : part) {
                 addresses.add(Requests.symbolicAddress(write.accessArea(), write.lids(), write.symbolCrc()));
+                values.add(write.value());
             }
-            byte[] reply = c.sendRequest(Protocol.Function.SET_MULTI_VARIABLES,
-                    Requests.writePayload(addresses, values.subList(start, end), c.qualifierVersion()), 4);
-            Map<Long, Long> itemErrors = Replies.writeErrors(reply, end - start);
-            if (itemErrors == null) {
-                Replies.checkWrite(reply, end - start); // the PLC refused the request as a whole: raises
-                throw new S7CommPlusException("Symbolic write refused");
+            return Requests.writePayload(addresses, values, c.qualifierVersion());
+        });
+        Map<Long, Long> errors = new LinkedHashMap<>();
+        for (RequestPlanner.Chunk<SymbolicWrite> chunk : chunks) {
+            int start = chunk.start();
+            int count = chunk.items().size();
+            Map<Long, Long> itemErrors;
+            try {
+                byte[] reply = c.sendRequest(Protocol.Function.SET_MULTI_VARIABLES, chunk.payload(), 4);
+                itemErrors = Replies.writeErrors(reply, count);
+                if (itemErrors == null) {
+                    Replies.checkWrite(reply, count); // the PLC refused the request as a whole: raises
+                    throw new S7CommPlusException("Symbolic write refused");
+                }
+            } catch (S7CommPlusException.ReturnValueException e) {
+                throw e;
+            } catch (IOException e) {
+                if (start == 0) {
+                    throw e;
+                }
+                throw new S7CommPlusException.WriteInterruptedException(errors, start, count, writes.size(), e);
             }
             for (Map.Entry<Long, Long> error : itemErrors.entrySet()) {
                 errors.put(start + error.getKey() - 1, error.getValue());
@@ -1163,6 +1235,12 @@ public class Client implements AutoCloseable {
         int changeCounter = subscriptionChangeCounter;
         Subscriptions.Request request = Subscriptions.buildRequest(c.subscriptionContainerId(), items, cycleMs, creditLimit,
                 changeCounter, subscriptionRelationId);
+        int frame = request.payload().length + c.requestFrameOverhead();
+        if (maxRequestBytes > 0 && frame > maxRequestBytes) {
+            // a PLC answers an oversized CreateObject by dropping the connection
+            throw new IllegalArgumentException(String.format("subscription request is %d bytes, over maxRequestBytes=%d; "
+                    + "use createSubscriptions() to spread the items over several subscriptions", frame, maxRequestBytes));
+        }
         byte[] reply = c.sendRequest(Protocol.Function.CREATE_OBJECT, request.payload(), request.integrityTail());
         Subscriptions.Created created = Subscriptions.parseCreated(reply);
         if (created.returnValue() != 0 || created.objectIds().isEmpty()) {
@@ -1173,6 +1251,64 @@ public class Client implements AutoCloseable {
         long id = created.objectIds().get(0);
         subscriptions.register(id, items, cycleMs, changeCounter, creditLimit, creditStep, queueSize);
         return id;
+    }
+
+    /**
+     * Creates as many data change subscriptions as {@code items} needs: one request must fit
+     * {@link #maxRequestBytes} (about 40 items with a one-level LID path at the default), so the
+     * items are split, in order, into groups that fit, each subscribed with the same settings. An
+     * item without a reference id gets its 1-based position in {@code items}, so ids stay unique
+     * across the groups.
+     *
+     * @return the subscription ids, one per group, in item order
+     * @throws IllegalArgumentException if items is empty, two items share a reference id, or one
+     *     item alone is too large for a request; nothing is sent
+     * @throws S7CommPlusException.SubscriptionsInterruptedException if a subscription after the
+     *     first fails; the ones created stay active. A failure of the first propagates unchanged.
+     */
+    public List<Long> createSubscriptions(List<Subscriptions.Item> items, long cycleMs, int creditLimit, int creditStep,
+            int queueSize) throws IOException {
+        Connection c = require();
+        List<RequestPlanner.Chunk<Subscriptions.Item>> groups = subscriptionGroups(items, c.subscriptionContainerId(), cycleMs,
+                creditLimit, maxRequestBytes, c.requestFrameOverhead());
+        List<Long> created = new ArrayList<>();
+        for (RequestPlanner.Chunk<Subscriptions.Item> group : groups) {
+            try {
+                created.add(createSubscription(group.items(), cycleMs, creditLimit, creditStep, queueSize));
+            } catch (IOException | RuntimeException e) {
+                if (created.isEmpty()) {
+                    throw e;
+                }
+                throw new S7CommPlusException.SubscriptionsInterruptedException(created, groups.size(), e);
+            }
+        }
+        return created;
+    }
+
+    /** The groups createSubscriptions subscribes, in item order (s7commplus {@code _plan_subscription_groups}). */
+    static List<RequestPlanner.Chunk<Subscriptions.Item>> subscriptionGroups(List<Subscriptions.Item> items, long containerId,
+            long cycleMs, int creditLimit, int maxRequestBytes, int overhead) {
+        if (items.isEmpty()) {
+            throw new IllegalArgumentException("a subscription requires at least one item");
+        }
+        List<Subscriptions.Item> numbered = new ArrayList<>();
+        java.util.Set<Long> used = new java.util.HashSet<>();
+        for (int i = 0; i < items.size(); i++) {
+            Subscriptions.Item item = items.get(i);
+            Subscriptions.Item withId = item.referenceId() != 0 ? item : item.withReferenceId(i + 1);
+            if (!used.add(withId.referenceId())) {
+                throw new IllegalArgumentException("duplicate subscription reference id " + withId.referenceId());
+            }
+            numbered.add(withId);
+        }
+        // the default change counter and relation id encode at least as long as the ones sent
+        return RequestPlanner.plan(numbered, 0, maxRequestBytes, overhead,
+                group -> Subscriptions.buildRequest(containerId, group, cycleMs, creditLimit, 1, 0x7fffc001L).payload());
+    }
+
+    /** {@link #createSubscriptions(List, long, int, int, int)} with a 100 ms cycle, 10 credits, step 5, queue 100. */
+    public List<Long> createSubscriptions(List<Subscriptions.Item> items) throws IOException {
+        return createSubscriptions(items, 100, 10, 5, 100);
     }
 
     /** Subscribes to browsed tags by name, with the default settings. */
