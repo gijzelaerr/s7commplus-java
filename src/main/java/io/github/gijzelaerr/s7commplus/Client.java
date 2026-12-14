@@ -28,6 +28,9 @@ public class Client implements AutoCloseable {
 
     private Connection connection;
     private Map<String, Tag> catalog;
+    private final Subscriptions.Registry subscriptions = new Subscriptions.Registry();
+    private int subscriptionChangeCounter = 1;
+    private long subscriptionRelationId = 0x7fffc001L;
     private IsoTcpTransport.ConnectionType connectionType = IsoTcpTransport.ConnectionType.HMI;
 
     /** The COTP identity to present (HMI by default). */
@@ -483,10 +486,127 @@ public class Client implements AutoCloseable {
         return errors;
     }
 
+    /** {@link #createSubscription(List, long, int, int, int)} with a 100 ms cycle, 10 credits, step 5, queue 100. */
+    public long createSubscription(List<Subscriptions.Item> items) throws IOException {
+        return createSubscription(items, 100, 10, 5, 100);
+    }
+
+    /**
+     * Creates a data change subscription; the PLC then pushes the items' initial values and their
+     * changes. Experimental, as in s7commplus.
+     *
+     * @param cycleMs the sampling cycle
+     * @param creditLimit notification credits (10 is what real S7-1500 PLCs accept; -1 unlimited)
+     * @param creditStep credits added before a finite limit runs out (0 to 255)
+     * @param queueSize notifications buffered for this subscription
+     * @return the subscription's object id
+     */
+    public long createSubscription(List<Subscriptions.Item> items, long cycleMs, int creditLimit, int creditStep, int queueSize)
+            throws IOException {
+        Connection c = require();
+        if (c.subscriptionContainerId() == 0) {
+            throw new S7CommPlusException("PLC did not provide a subscription container object");
+        }
+        if (creditStep < 0 || creditStep > 255) {
+            throw new IllegalArgumentException("credit step must be between 0 and 255");
+        }
+        if (queueSize <= 0) {
+            throw new IllegalArgumentException("queue size must be positive");
+        }
+        int changeCounter = subscriptionChangeCounter;
+        Subscriptions.Request request = Subscriptions.buildRequest(c.subscriptionContainerId(), items, cycleMs, creditLimit,
+                changeCounter, subscriptionRelationId);
+        byte[] reply = c.sendRequest(Protocol.Function.CREATE_OBJECT, request.payload(), request.integrityTail());
+        Subscriptions.Created created = Subscriptions.parseCreated(reply);
+        if (created.returnValue() != 0 || created.objectIds().isEmpty()) {
+            throw new S7CommPlusException(String.format("Subscription creation failed: PLC returned 0x%X", created.returnValue()));
+        }
+        subscriptionChangeCounter = subscriptionChangeCounter % 0xff + 1;
+        subscriptionRelationId = (subscriptionRelationId + 1) & 0xffffffffL;
+        long id = created.objectIds().get(0);
+        subscriptions.register(id, changeCounter, creditLimit, creditStep, queueSize);
+        return id;
+    }
+
+    /** Subscribes to browsed tags by name, with the default settings. */
+    public long subscribeTags(List<String> names) throws IOException {
+        List<Subscriptions.Item> items = new ArrayList<>();
+        for (Tag tag : resolveTags(names)) {
+            items.add(Subscriptions.Item.of(tag));
+        }
+        return createSubscription(items);
+    }
+
+    /**
+     * Waits up to {@code timeoutMillis} for a notification of {@code subscriptionId} (any
+     * subscription when null), replenishing credits on the way.
+     *
+     * @throws java.net.SocketTimeoutException when none arrives in time
+     */
+    public Subscriptions.Notification receiveSubscriptionNotification(Long subscriptionId, int timeoutMillis) throws IOException {
+        Connection c = require();
+        if (subscriptionId != null) {
+            Subscriptions.Notification queued = subscriptions.pop(subscriptionId);
+            if (queued != null) {
+                return queued;
+            }
+        }
+        long deadline = System.nanoTime() + timeoutMillis * 1_000_000L;
+        while (true) {
+            long remaining = (deadline - System.nanoTime()) / 1_000_000L;
+            if (remaining <= 0) {
+                throw new java.net.SocketTimeoutException("No subscription notification within " + timeoutMillis + " ms");
+            }
+            Subscriptions.Notification notification = Subscriptions.parse(c.receiveNotification((int) remaining));
+            Integer credit = subscriptions.route(notification);
+            if (credit == null) {
+                continue;
+            }
+            if (credit > 0) {
+                c.sendSubscriptionCredit(notification.subscriptionId(), credit);
+            }
+            long target = subscriptionId == null ? notification.subscriptionId() : subscriptionId;
+            Subscriptions.Notification queued = subscriptions.pop(target);
+            if (queued != null) {
+                return queued;
+            }
+        }
+    }
+
+    /** Calls {@code callback} for each notification of the subscription this client receives. */
+    public void addSubscriptionCallback(long subscriptionId, java.util.function.Consumer<Subscriptions.Notification> callback) {
+        subscriptions.addCallback(subscriptionId, callback);
+    }
+
+    public void removeSubscriptionCallback(long subscriptionId, java.util.function.Consumer<Subscriptions.Notification> callback) {
+        subscriptions.removeCallback(subscriptionId, callback);
+    }
+
+    /** Queue overflow and sequence-gap counters of a subscription. */
+    public Subscriptions.Diagnostics subscriptionDiagnostics(long subscriptionId) {
+        return subscriptions.diagnostics(subscriptionId);
+    }
+
+    /**
+     * Deletes one data subscription (the subscription object, not the session's container, so new
+     * ones can still be created).
+     *
+     * @throws IllegalArgumentException if it is not a live subscription of this session; nothing is sent
+     */
+    public void deleteSubscription(long subscriptionId) throws IOException {
+        Connection c = require();
+        if (!subscriptions.contains(subscriptionId)) {
+            throw new IllegalArgumentException(String.format("Unknown subscription 0x%x", subscriptionId));
+        }
+        c.sendRequest(Protocol.Function.DELETE_OBJECT, Subscriptions.deleteRequest(subscriptionId, c.qualifierVersion()), 4);
+        subscriptions.unregister(subscriptionId);
+    }
+
     /** Ends the session. */
     @Override
     public void close() {
         catalog = null;
+        subscriptions.clear();
         if (connection != null) {
             connection.close();
             connection = null;
