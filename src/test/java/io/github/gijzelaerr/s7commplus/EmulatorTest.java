@@ -522,6 +522,29 @@ class EmulatorTest {
     }
 
     @Test
+    void peerCertificateFingerprintPinsTheCertificate() throws Exception {
+        try (Emulator emulator = new Emulator("--version", "2", "--tls")) {
+            byte[] fingerprint;
+            try (Client client = emulator.connect()) {
+                fingerprint = client.peerCertificateFingerprint();
+                assertEquals(32, fingerprint.length);
+                byte[] pem = java.nio.file.Files.readAllBytes(emulator.certificate);
+                java.security.cert.Certificate cert = java.security.cert.CertificateFactory.getInstance("X.509")
+                        .generateCertificate(new java.io.ByteArrayInputStream(pem));
+                assertArrayEquals(java.security.MessageDigest.getInstance("SHA-256").digest(cert.getEncoded()), fingerprint);
+            }
+            try (Client pinned = new Client()) {
+                pinned.connect("127.0.0.1", emulator.port, new Connection.Options().timeout(5000)
+                        .tls(new TlsOptions().pinnedFingerprint(HexFormat.of().formatHex(fingerprint))));
+                assertArrayEquals(fingerprint, pinned.peerCertificateFingerprint());
+            }
+        }
+        try (Emulator emulator = new Emulator(); Client client = emulator.connect()) {
+            assertNull(client.peerCertificateFingerprint());
+        }
+    }
+
+    @Test
     void sessionKeySessionReportsItsFingerprint() throws Exception {
         try (Emulator emulator = new Emulator("--sessionkey", "00:0448ACCBD5A0BFD2"); Client client = emulator.connect()) {
             assertEquals("00:0448ACCBD5A0BFD2", client.sessionKeyFingerprint());

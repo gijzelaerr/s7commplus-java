@@ -251,6 +251,14 @@ public class Client implements AutoCloseable {
         return device == null ? null : DeviceInfo.parse(device);
     }
 
+    /**
+     * SHA-256 of the PLC's TLS certificate (32 bytes), or null without TLS; its hex is what
+     * {@link TlsOptions#pinnedFingerprint(String)} takes.
+     */
+    public byte[] peerCertificateFingerprint() {
+        return connection == null ? null : connection.peerCertificateFingerprint();
+    }
+
     /** The public key of the V1 SessionKey in use ({@code FF:HHHHHHHHHHHHHHHH}), or null on TLS or without one. */
     public String sessionKeyFingerprint() {
         return connection == null ? null : connection.sessionKeyFingerprint();
