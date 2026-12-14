@@ -749,6 +749,15 @@ public final class Connection implements AutoCloseable {
         return protectionLevel;
     }
 
+    /**
+     * Bytes a request frame adds to its payload, for sizing requests: the 4-byte frame header and
+     * trailer, the 14-byte request header, the IntegrityId at its longest (5 bytes) when the
+     * session sends one, and the HMAC (33 bytes) with a SessionKey. TLS, COTP and TPKT are not counted.
+     */
+    public int requestFrameOverhead() {
+        return 4 + 14 + (usesIntegrityId() ? 5 : 0) + (sessionKey != null ? 33 : 0) + 4;
+    }
+
     private boolean usesIntegrityId() {
         return withIntegrityId && (protocolVersion >= Protocol.V2 || sessionKey != null);
     }

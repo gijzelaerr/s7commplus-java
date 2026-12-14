@@ -46,6 +46,75 @@ public class S7CommPlusException extends IOException {
         }
     }
 
+    /**
+     * A multi-item write split over several requests that a failure interrupted after its first
+     * request. Positions are 0-based across the whole batch: the {@link #answered()} items before
+     * the request in flight were answered (refusals in {@link #itemErrors()}), the {@link #inFlight()}
+     * items of that request may or may not have been written, and the rest were never sent. The
+     * interrupting failure is the cause.
+     */
+    public static class WriteInterruptedException extends S7CommPlusException {
+        private static final long serialVersionUID = 1L;
+        private final transient java.util.Map<Long, Long> itemErrors;
+        private final int answered;
+        private final int inFlight;
+        private final int total;
+
+        public WriteInterruptedException(java.util.Map<Long, Long> itemErrors, int answered, int inFlight, int total,
+                Throwable cause) {
+            super(message(answered, inFlight, total) + " (" + cause.getMessage() + ")", cause);
+            this.itemErrors = java.util.Collections.unmodifiableMap(new java.util.LinkedHashMap<>(itemErrors));
+            this.answered = answered;
+            this.inFlight = inFlight;
+            this.total = total;
+        }
+
+        private static String message(int answered, int inFlight, int total) {
+            String text = String.format("Write interrupted after %d of %d items were answered: items %d-%d may or may "
+                    + "not have been written", answered, total, answered, answered + inFlight - 1);
+            if (answered + inFlight < total) {
+                text += String.format(" and items %d-%d were not sent", answered + inFlight, total - 1);
+            }
+            return text;
+        }
+
+        /** The PLC error of each item refused before the interruption, by 0-based position. */
+        public java.util.Map<Long, Long> itemErrors() {
+            return itemErrors;
+        }
+
+        public int answered() {
+            return answered;
+        }
+
+        public int inFlight() {
+            return inFlight;
+        }
+
+        public int total() {
+            return total;
+        }
+    }
+
+    /**
+     * {@code Client.createSubscriptions} failed after creating some subscriptions, which stay
+     * active ({@link #created()}); the failure is the cause.
+     */
+    public static class SubscriptionsInterruptedException extends S7CommPlusException {
+        private static final long serialVersionUID = 1L;
+        private final transient java.util.List<Long> created;
+
+        public SubscriptionsInterruptedException(java.util.List<Long> created, int total, Throwable cause) {
+            super(String.format("created %d of %d subscriptions, then: %s", created.size(), total, cause.getMessage()), cause);
+            this.created = java.util.List.copyOf(created);
+        }
+
+        /** The ids of the subscriptions created before the failure, in item order. */
+        public java.util.List<Long> created() {
+            return created;
+        }
+    }
+
     /** A tag name the browsed catalog does not have. */
     public static class UnknownTagException extends S7CommPlusException {
         private static final long serialVersionUID = 1L;

@@ -36,6 +36,11 @@ public final class Subscriptions {
             }
         }
 
+        /** This item with another reference id (0: its 1-based position in the subscription). */
+        public Item withReferenceId(long id) {
+            return new Item(accessArea, lids, accessSubArea, symbolCrc, id);
+        }
+
         /** An item for a browsed tag, with symbol CRC 0 like named reads (PLCs reject the browsed CRC). */
         public static Item of(Tag tag) {
             return new Item(tag.accessArea(), tag.lids(), null, 0, 0);

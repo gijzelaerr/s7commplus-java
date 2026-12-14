@@ -567,6 +567,45 @@ class EmulatorTest {
     }
 
     @Test
+    void batchesAreSplitByRequestSize() throws Exception {
+        try (Emulator emulator = new Emulator("--browse"); Client client = emulator.connect()) {
+            assertEquals(Client.MAX_REQUEST_BYTES, client.maxRequestBytes());
+            client.maxRequestBytes(150).maxItemsPerRequest(0);
+            List<Client.DbRange> ranges = new ArrayList<>();
+            for (int i = 0; i < 40; i++) {
+                ranges.add(new Client.DbRange(3, i * 6L, 6));
+            }
+            List<byte[]> values = client.dbReadMulti(ranges);
+            for (int i = 0; i < 40; i++) {
+                byte[] expected = new byte[6];
+                for (int j = 0; j < 6; j++) {
+                    expected[j] = (byte) (i * 6 + j);
+                }
+                assertArrayEquals(expected, values.get(i), "range " + i);
+            }
+            List<Client.DbWrite> writes = new ArrayList<>();
+            for (int i = 0; i < 20; i++) {
+                writes.add(new Client.DbWrite(3, i * 10L, new byte[] {(byte) i, (byte) (i + 1)}));
+            }
+            client.dbWriteMulti(writes);
+            assertArrayEquals(new byte[] {19, 20}, client.dbRead(3, 190, 2));
+            assertThrows(IllegalArgumentException.class, () -> client.dbWrite(3, 0, new byte[200]));
+
+            List<Subscriptions.Item> items = new ArrayList<>();
+            for (String name : List.of("DB6.count", "DB6.total", "DB6.count", "DB6.total")) {
+                items.add(Subscriptions.Item.of(client.resolveTag(name)));
+            }
+            client.maxRequestBytes(200);
+            assertThrows(IllegalArgumentException.class, () -> client.createSubscription(items));
+            List<Long> ids = client.createSubscriptions(items);
+            assertTrue(ids.size() > 1, ids.toString());
+            for (long id : ids) {
+                assertEquals(id, client.receiveSubscriptionNotification(id, 5000).subscriptionId());
+            }
+        }
+    }
+
+    @Test
     void autoReconnectRunsAReadOnceMoreOnAFreshSession() throws Exception {
         try (Emulator emulator = new Emulator("--rst-after-read"); Client client = emulator.connect()) {
             assertFalse(client.autoReconnect());

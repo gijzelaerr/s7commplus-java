@@ -25,7 +25,10 @@ decompresses the zlib-compressed XML metadata PLCs send (`Blobs`, `exploreXml`);
 dictionaries in `zlib_dicts/` come from thomas-v2/S7CommPlusDriver under the LGPL-3.0 (see
 its `NOTICE-S7CommPlusDriver`). It reads the comments TIA Portal keeps on variables, in
 every language, keyed by the names `browse()` returns (`getComments`, `Comments.find` falls
-back from an element to its array). It creates data change subscriptions (`createSubscription`, `subscribeTags`) and
+back from an element to its array). Batches are split over requests by item count and frame size (`maxItemsPerRequest`,
+`maxRequestBytes`, 50 and 900 bytes by default, as in s7commplus). It creates data change
+subscriptions (`createSubscription`, `subscribeTags`; `createSubscriptions` spreads many items
+over several) and
 receives their notifications, replenishing credits, and reads the current alarms
 (`readAlarms`) or subscribes to alarm events (`createAlarmSubscription`,
 `receiveAlarmNotification`), with texts and associated values. It reads the CPU state,
