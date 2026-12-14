@@ -201,6 +201,14 @@ public final class Connection implements AutoCloseable {
         return sessionKey == null ? null : keyFamily;
     }
 
+    /**
+     * SHA-256 of the TLS certificate the PLC presented (32 bytes), or null without TLS; its hex is
+     * what {@link TlsOptions#pinnedFingerprint(String)} takes.
+     */
+    public byte[] peerCertificateFingerprint() {
+        return link instanceof SecureLink secure ? secure.peerFingerprint() : null;
+    }
+
     /** The effective protection level read after the setup, or null if the PLC reported none. */
     public Long protectionLevel() {
         return protectionLevel;
