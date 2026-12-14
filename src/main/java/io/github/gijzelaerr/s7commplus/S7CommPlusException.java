@@ -30,6 +30,22 @@ public class S7CommPlusException extends IOException {
         }
     }
 
+    /**
+     * The connection to the PLC was lost (closed by the peer, reset, or found closed). A read on
+     * a client with auto-reconnect on is run once more on a fresh session.
+     */
+    public static class ConnectionLostException extends S7CommPlusException {
+        private static final long serialVersionUID = 1L;
+
+        public ConnectionLostException(String message) {
+            super(message);
+        }
+
+        public ConnectionLostException(String message, Throwable cause) {
+            super(message, cause);
+        }
+    }
+
     /** The reply did not arrive in time; the session is closed. */
     public static class TimeoutException extends S7CommPlusException {
         private static final long serialVersionUID = 1L;

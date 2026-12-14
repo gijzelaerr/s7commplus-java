@@ -273,7 +273,30 @@ public final class Subscriptions {
         }
     }
 
+    /** What it takes to recreate one data subscription after a reconnect. */
+    public record Spec(long subscriptionId, List<Item> items, long cycleMs, int creditLimit, int creditStep, int queueSize,
+            List<Consumer<Notification>> callbacks) {
+        public Spec {
+            items = List.copyOf(items);
+            callbacks = List.copyOf(callbacks);
+        }
+    }
+
+    /**
+     * Outcome of {@code Client.resubscribe()}: {@code restored} maps each old subscription id to
+     * the id of the recreated subscription; {@code failed} maps the old id of every subscription
+     * that could not be recreated to its error, and those stay pending for another try.
+     */
+    public record RestoreResult(Map<Long, Long> restored, Map<Long, Exception> failed) {
+        public RestoreResult {
+            restored = Collections.unmodifiableMap(new LinkedHashMap<>(restored));
+            failed = Collections.unmodifiableMap(new LinkedHashMap<>(failed));
+        }
+    }
+
     private static final class State {
+        List<Item> items = List.of();
+        long cycleMs;
         final int changeCounter;
         final int creditLimit;
         final int creditStep;
@@ -310,11 +333,20 @@ public final class Subscriptions {
         private final Set<Long> retired = new HashSet<>();
         long unmatched;
 
+        private final Map<Long, Spec> restorable = new LinkedHashMap<>();
+
         void register(long id, int changeCounter, int creditLimit, int creditStep, int queueSize) {
+            register(id, List.of(), 100, changeCounter, creditLimit, creditStep, queueSize);
+        }
+
+        void register(long id, List<Item> items, long cycleMs, int changeCounter, int creditLimit, int creditStep,
+                int queueSize) {
             if (queueSize <= 0) {
                 throw new IllegalArgumentException("queue size must be positive");
             }
             State state = new State(changeCounter, creditLimit, creditStep, queueSize);
+            state.items = List.copyOf(items);
+            state.cycleMs = cycleMs;
             retired.remove(id);
             states.put(id, state);
             Deque<Notification> kept = new ArrayDeque<>();
@@ -335,7 +367,16 @@ public final class Subscriptions {
             orphans.removeIf(n -> n.subscriptionId() == id);
         }
 
+        /**
+         * Drops every subscription, remembering the live ones so they can be recreated. A second
+         * clear with nothing live keeps what the first remembered.
+         */
         void clear() {
+            if (!states.isEmpty()) {
+                restorable.clear();
+                states.forEach((id, state) -> restorable.put(id, new Spec(id, state.items, state.cycleMs, state.creditLimit,
+                        state.creditStep, state.queueSize, state.callbacks)));
+            }
             states.clear();
             orphans.clear();
             retired.clear();
@@ -343,6 +384,23 @@ public final class Subscriptions {
 
         boolean contains(long id) {
             return states.containsKey(id);
+        }
+
+        boolean isEmpty() {
+            return states.isEmpty();
+        }
+
+        /** Subscriptions lost with the last session and not recreated yet. */
+        List<Spec> pendingRestore() {
+            return List.copyOf(restorable.values());
+        }
+
+        void markRestored(long oldId) {
+            restorable.remove(oldId);
+        }
+
+        void forgetPendingRestore() {
+            restorable.clear();
         }
 
         private State state(long id) {

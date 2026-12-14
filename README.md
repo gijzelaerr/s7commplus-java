@@ -29,7 +29,10 @@ receives their notifications, replenishing credits, and reads the current alarms
 (`readAlarms`) or subscribes to alarm events (`createAlarmSubscription`,
 `receiveAlarmNotification`), with texts and associated values. It reads the CPU state,
 identification (I&M records, module name) and clock, sets the clock, and switches the
-CPU between STOP and RUN. Block upload and download are not implemented, as in
+CPU between STOP and RUN. `reconnect()` rebuilds the session with the parameters and password
+of the last connect and `resubscribe()` recreates the data subscriptions lost with it; with
+`autoReconnect(true)` a read (never a write) that finds the connection lost reconnects and runs
+once more, as in s7commplus. Block upload and download are not implemented, as in
 s7commplus. It has been tested against the Python
 s7commplus emulator only, never a real PLC. Do not connect this to production equipment:
 test only against an isolated, non-safety-critical controller.

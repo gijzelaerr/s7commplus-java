@@ -141,7 +141,7 @@ public final class IsoTcpTransport implements AutoCloseable {
             }
             if (n < 0) {
                 close();
-                throw new S7CommPlusException("Connection closed by peer");
+                throw new S7CommPlusException.ConnectionLostException("Connection closed by peer");
             }
             read += n;
         }
@@ -169,7 +169,7 @@ public final class IsoTcpTransport implements AutoCloseable {
             writeTpkt(ByteWriter.concat(new byte[] {2, (byte) COTP_DT, (byte) 0x80}, data));
         } catch (IOException e) {
             close();
-            throw e instanceof S7CommPlusException ? e : new S7CommPlusException("Send failed: " + e.getMessage(), e);
+            throw e instanceof S7CommPlusException ? e : new S7CommPlusException.ConnectionLostException("Send failed: " + e.getMessage(), e);
         }
     }
 
@@ -185,7 +185,7 @@ public final class IsoTcpTransport implements AutoCloseable {
             throw e;
         } catch (IOException e) {
             close();
-            throw new S7CommPlusException("Receive failed: " + e.getMessage(), e);
+            throw new S7CommPlusException.ConnectionLostException("Receive failed: " + e.getMessage(), e);
         }
         if (pdu.length < 3) {
             throw new S7CommPlusException("Invalid COTP DT: too short");
