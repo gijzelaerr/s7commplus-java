@@ -15,6 +15,7 @@ import java.util.ArrayList;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Objects;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Assumptions;
@@ -339,6 +340,37 @@ class EmulatorTest {
             assertThrows(IllegalArgumentException.class, () -> client.writeValue("DB41.aBool", List.of(true)));
             assertThrows(S7CommPlusException.class, () -> client.readValue("DB6.missing"));
             assertEquals(-123L, client.readValue("DB6.count"));
+        }
+    }
+
+    @Test
+    void commentsMatchPython() throws Exception {
+        try (Emulator emulator = new Emulator("--comments"); Client client = emulator.connect()) {
+            Comments comments = client.getComments();
+            List<String> ours = new ArrayList<>();
+            ours.add("present\t" + String.join(",", comments.languagesPresent()));
+            for (String name : new java.util.TreeSet<>(comments.keySet())) {
+                ours.add(name + "\t" + String.join(",", comments.languages(name).keySet()) + "\t" + comments.get(name)
+                        + "\t" + Objects.toString(comments.find(name, "de-DE"), "None"));
+            }
+            for (String query : List.of("DB1.level", "DB1.limits[1]", "DB1.motor.speed", "DB3.speed", "IArea.Drive.current",
+                    "DB9.x", "IArea.Stop")) {
+                ours.add("find\t" + query + "\t" + Objects.toString(comments.find(query), "None"));
+            }
+            Process process = new ProcessBuilder(System.getenv().getOrDefault("S7COMMPLUS_PYTHON", "python3"),
+                    Path.of("integration", "comments.py").toString(), Integer.toString(emulator.port))
+                    .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+            List<String> theirs = new ArrayList<>();
+            try (BufferedReader out = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                for (String line = out.readLine(); line != null; line = out.readLine()) {
+                    theirs.add(line);
+                }
+            }
+            assertTrue(process.waitFor(60, TimeUnit.SECONDS));
+            assertEquals(0, process.exitValue(), "comments.py failed");
+            assertEquals(theirs, ours);
+            assertEquals("Plant motor speed", comments.get("DB1.motor.speed"));
+            assertEquals(11, comments.size());
         }
     }
 
