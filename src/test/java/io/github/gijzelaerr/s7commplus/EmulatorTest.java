@@ -1,0 +1,218 @@
+package io.github.gijzelaerr.s7commplus;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+import java.io.BufferedReader;
+import java.io.IOException;
+import java.io.InputStreamReader;
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+import org.junit.jupiter.api.Assumptions;
+import org.junit.jupiter.api.Test;
+
+/**
+ * The client against the Python s7commplus emulator ({@code integration/emulator.py}). Runs with
+ * the interpreter in {@code S7COMMPLUS_PYTHON} (default {@code python3}); skipped when that has no
+ * s7commplus package, unless {@code S7COMMPLUS_REQUIRE_EMULATOR} is set, as CI does.
+ */
+class EmulatorTest {
+    private static final String LEGACY_DEVICE = "1;6ES7 512-1DK01-0AB0 ;V2.9";
+    private static final String NEW_DEVICE = "1;6ES7 512-1DK01-0AB0 ;V3.1";
+
+    /** A running emulator; closing it closes its stdin and waits for it to exit. */
+    static final class Emulator implements AutoCloseable {
+        final Process process;
+        final int port;
+        final Path certificate;
+
+        Emulator(String... arguments) throws IOException {
+            List<String> command = new ArrayList<>();
+            String python = System.getenv().getOrDefault("S7COMMPLUS_PYTHON", "python3");
+            command.add(python);
+            command.add(Path.of("integration", "emulator.py").toString());
+            command.addAll(List.of(arguments));
+            Process started;
+            try {
+                started = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+            } catch (IOException e) {
+                skipOrFail("cannot run " + python + ": " + e.getMessage());
+                throw e;
+            }
+            process = started;
+            BufferedReader out = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8));
+            String portLine = out.readLine();
+            String certLine = out.readLine();
+            if (portLine == null || certLine == null) {
+                process.destroy();
+                skipOrFail("the emulator did not start (is s7commplus installed for " + python + "?)");
+            }
+            port = Integer.parseInt(portLine.trim());
+            certificate = certLine.trim().equals("-") ? null : Path.of(certLine.trim());
+        }
+
+        private static void skipOrFail(String reason) {
+            if (System.getenv("S7COMMPLUS_REQUIRE_EMULATOR") != null) {
+                throw new AssertionError(reason);
+            }
+            Assumptions.abort(reason);
+        }
+
+        Client connect() throws IOException {
+            return connect(null, "");
+        }
+
+        Client connect(String password, String username) throws IOException {
+            Connection.Options options = new Connection.Options().timeout(5000);
+            if (certificate != null) {
+                options.tls(new TlsOptions().caCertificates(certificate));
+            }
+            Client client = new Client();
+            client.connect("127.0.0.1", port, options, password, username);
+            return client;
+        }
+
+        @Override
+        public void close() throws IOException {
+            process.getOutputStream().close();
+            try {
+                if (!process.waitFor(10, TimeUnit.SECONDS)) {
+                    process.destroyForcibly();
+                }
+            } catch (InterruptedException e) {
+                process.destroyForcibly();
+                Thread.currentThread().interrupt();
+            }
+        }
+    }
+
+    private static byte[] range(int from, int to) {
+        byte[] bytes = new byte[to - from];
+        for (int i = from; i < to; i++) {
+            bytes[i - from] = (byte) i;
+        }
+        return bytes;
+    }
+
+    private static void readAndWrite(Client client) throws IOException {
+        assertArrayEquals(range(0, 16), client.dbRead(1, 0, 16));
+        assertArrayEquals(range(2, 6), client.dbRead(1, 2, 4));
+        client.dbWrite(7, 0, new byte[] {1, 2, 3, 4});
+        assertArrayEquals(new byte[] {1, 2, 3, 4}, client.dbRead(7, 0, 4));
+        client.dbWrite(7, 1, new byte[] {9});
+        assertArrayEquals(new byte[] {1, 9, 3, 4}, client.dbRead(7, 0, 4));
+        List<byte[]> values = client.dbReadMulti(List.of(new Client.DbRange(1, 4, 2), new Client.DbRange(7, 0, 2)));
+        assertEquals(2, values.size());
+        assertArrayEquals(new byte[] {4, 5}, values.get(0));
+        assertArrayEquals(new byte[] {1, 9}, values.get(1));
+        client.dbWriteMulti(List.of(new Client.DbWrite(7, 0, new byte[] {0, 0}), new Client.DbWrite(7, 2, new byte[] {7})));
+        assertArrayEquals(new byte[] {0, 0, 7, 4}, client.dbRead(7, 0, 4));
+    }
+
+    @Test
+    void plainV1Session() throws Exception {
+        try (Emulator emulator = new Emulator(); Client client = emulator.connect()) {
+            assertEquals(Protocol.V1, client.connection().protocolVersion());
+            assertFalse(client.connection().tlsActive());
+            assertTrue(client.connection().sessionId() != 0);
+            readAndWrite(client);
+        }
+    }
+
+    @Test
+    void largeReadAcrossFragments() throws Exception {
+        byte[] expected = new byte[256];
+        for (int i = 0; i < expected.length; i++) {
+            expected[i] = (byte) i;
+        }
+        try (Emulator emulator = new Emulator("--max-pdu", "64"); Client client = emulator.connect()) {
+            assertArrayEquals(expected, client.dbRead(3, 0, 256));
+            readAndWrite(client);
+        }
+    }
+
+    @Test
+    void listsDatablocks() throws Exception {
+        try (Emulator emulator = new Emulator(); Client client = emulator.connect()) {
+            List<Long> numbers = new ArrayList<>();
+            for (Client.ProgramObject block : client.listDatablocks()) {
+                assertTrue(block.isDatablock());
+                numbers.add(block.number());
+            }
+            assertTrue(numbers.containsAll(List.of(1L, 3L, 7L)), numbers.toString());
+        }
+    }
+
+    @Test
+    void missingDatablockFails() throws Exception {
+        try (Emulator emulator = new Emulator(); Client client = emulator.connect()) {
+            assertThrows(S7CommPlusException.class, () -> client.dbRead(99, 0, 4));
+            // The session survives the failed read.
+            assertArrayEquals(range(0, 4), client.dbRead(1, 0, 4));
+        }
+    }
+
+    @Test
+    void tlsV2Session() throws Exception {
+        try (Emulator emulator = new Emulator("--version", "2", "--tls"); Client client = emulator.connect()) {
+            assertTrue(client.connection().tlsActive());
+            assertEquals(Protocol.V2, client.connection().protocolVersion());
+            readAndWrite(client);
+        }
+    }
+
+    @Test
+    void tlsSessionWithFragmentedReplies() throws Exception {
+        try (Emulator emulator = new Emulator("--version", "2", "--tls", "--max-pdu", "64"); Client client = emulator.connect()) {
+            assertTrue(client.connection().tlsActive());
+            assertEquals(256, client.dbRead(3, 0, 256).length);
+            readAndWrite(client);
+        }
+    }
+
+    @Test
+    void legacyLegitimation() throws Exception {
+        String[] arguments = {"--version", "2", "--tls", "--device", LEGACY_DEVICE, "--protection-level", "3", "--password", "secret"};
+        try (Emulator emulator = new Emulator(arguments)) {
+            try (Client client = emulator.connect()) {
+                assertEquals(3L, client.protectionLevel());
+                assertThrows(S7CommPlusException.AuthenticationException.class, () -> client.authenticate("wrong", ""));
+                assertEquals(3L, client.protectionLevel());
+                client.authenticate("secret", "");
+                assertEquals(0L, client.protectionLevel());
+                assertArrayEquals(range(2, 6), client.dbRead(1, 2, 4));
+            }
+            try (Client client = emulator.connect("secret", "")) {
+                assertEquals(0L, client.protectionLevel());
+            }
+        }
+    }
+
+    @Test
+    void newLegitimation() throws Exception {
+        Assumptions.assumeTrue(TlsLink.keyingMaterialExportSupported(), "this JDK cannot export TLS keying material");
+        for (String username : List.of("", "admin")) {
+            String[] arguments = {
+                "--version", "2", "--tls", "--device", NEW_DEVICE, "--protection-level", "4", "--password", "sécret",
+                "--username", username
+            };
+            try (Emulator emulator = new Emulator(arguments)) {
+                try (Client client = emulator.connect()) {
+                    assertEquals(4L, client.protectionLevel());
+                    client.authenticate("sécret", username);
+                    assertEquals(0L, client.protectionLevel());
+                }
+                try (Client client = emulator.connect()) {
+                    assertThrows(S7CommPlusException.AuthenticationException.class, () -> client.authenticate("wrong", username));
+                    assertEquals(4L, client.protectionLevel());
+                }
+            }
+        }
+    }
+}

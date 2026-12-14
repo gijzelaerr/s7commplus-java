@@ -210,4 +210,57 @@ public final class Legitimation {
         }
         return null;
     }
+
+    /** The legacy response: SHA-1(password) XORed with the 20-byte challenge. */
+    public static byte[] legacyResponse(String password, byte[] challenge) {
+        byte[] hash = Crypto.sha1(password.getBytes(StandardCharsets.UTF_8));
+        byte[] response = new byte[20];
+        for (int i = 0; i < 20; i++) {
+            response[i] = (byte) (hash[i] ^ challenge[i]);
+        }
+        return response;
+    }
+
+    private static byte[] blobValue(byte[] data) {
+        return new ByteWriter().u8(0).u8(DataType.BLOB).vlqU32(0).vlqU32(data.length).bytes(data).toByteArray();
+    }
+
+    /**
+     * The plaintext of the new exchange: a struct with the legitimation type, the user name and
+     * the password, each a BLOB. Without a user name the type is 1 and the password travels as its
+     * SHA-1 hash; with one the type is 2 and it travels as UTF-8.
+     */
+    static byte[] newPayload(String password, String username) {
+        boolean user = !username.isEmpty();
+        byte[] secret = user ? password.getBytes(StandardCharsets.UTF_8) : Crypto.sha1(password.getBytes(StandardCharsets.UTF_8));
+        return new ByteWriter().u8(0).u8(DataType.STRUCT).u32(40400)
+                .vlqU32(40401).u8(0).u8(DataType.UDINT).vlqU32(user ? 2 : 1)
+                .vlqU32(40402).bytes(blobValue(username.getBytes(StandardCharsets.UTF_8)))
+                .vlqU32(40403).bytes(blobValue(secret)).u8(0).toByteArray();
+    }
+
+    /**
+     * The new response: the payload under AES-256-CBC with key SHA-256(OMS secret) and the first 16
+     * challenge bytes as the IV.
+     */
+    public static byte[] newResponse(String password, String username, byte[] challenge, byte[] omsSecret) {
+        return Crypto.aesCbcEncrypt(Crypto.sha256(omsSecret), java.util.Arrays.copyOf(challenge, 16),
+                newPayload(password, username));
+    }
+
+    /** The SetVariable value of a response: a USINT array (legacy, address 304) or a BLOB (new, address 1846). */
+    static byte[] responseValue(Mode mode, byte[] response) {
+        if (mode == Mode.LEGACY) {
+            return new ByteWriter().u8(0x10).u8(DataType.USINT).vlqU32(response.length).bytes(response).toByteArray();
+        }
+        return new ByteWriter().u8(0).u8(DataType.BLOB).u8(0).vlqU32(response.length).bytes(response).toByteArray();
+    }
+
+    /** Whether a return value names refused credentials. */
+    static boolean credentialsRefused(long value) {
+        ReturnValue decoded = ReturnValue.of(value);
+        return decoded.code() == ReturnValue.SERVICE_SESSION_DELEGITIMATED
+                || decoded.code() == ReturnValue.SERVICE_SESSION_DELEGITIMATED_LEGACY
+                || (decoded.source() == 24 && decoded.generic() == 3);
+    }
 }

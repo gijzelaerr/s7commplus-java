@@ -7,14 +7,41 @@ conformance corpus, the language-neutral cases generated from the Lean model.
 
 **Status:** in progress. The codecs (VLQ, PValues, object trees, type-information lists,
 subscription and alarm notifications, legitimation replies) pass every kind of the corpus.
-The client follows. Do not connect this to production equipment: test only
-against an isolated, non-safety-critical controller.
+The client connects over plain S7CommPlus V1 and over TLS (V2), reads and writes data
+blocks (single and multi-item), lists data blocks and legitimates with a password (legacy
+and new, the new one on JDK 25 or later). Not yet: the V1 SessionKey handshake and V3,
+symbolic access, subscriptions and alarms. It has been tested against the Python
+s7commplus emulator only, never a real PLC. Do not connect this to production equipment:
+test only against an isolated, non-safety-critical controller.
+
+```java
+import io.github.gijzelaerr.s7commplus.Client;
+
+try (Client client = new Client()) {
+    client.connect("192.168.1.10", 102);
+    byte[] data = client.dbRead(1, 0, 4);
+    client.dbWrite(1, 0, new byte[] {1, 2, 3, 4});
+}
+```
+
+For TLS pass `new Connection.Options().tls(new TlsOptions().caCertificates(path))` to
+`connect`, and a password (and user name for a UMAC login) to `connect` or `authenticate`.
 
 ## Build
 
 ```console
 mvn verify
 ```
+
+`EmulatorTest` runs the client against the Python s7commplus emulator
+(`integration/emulator.py`), installed at the commit in `EMULATOR_PIN`:
+
+```console
+python -m pip install "s7commplus @ git+https://github.com/gijzelaerr/s7commplus@$(cat EMULATOR_PIN)"
+S7COMMPLUS_PYTHON=python S7COMMPLUS_REQUIRE_EMULATOR=1 mvn verify
+```
+
+Without the emulator those tests are skipped.
 
 ## Conformance
 
@@ -33,8 +60,9 @@ s7commplus until each is fixed.
 
 S7CommPlus V2 and V3 derive a session secret with the TLS 1.3 exporter (label
 `EXPERIMENTAL_OMS`). The JDK can export keying material from JDK 25
-([JDK-8341346](https://bugs.openjdk.org/browse/JDK-8341346)); on Java 17 to 24 the TLS
-support, when added, will need BouncyCastle's TLS provider. CI builds on Java 17 and 25.
+([JDK-8341346](https://bugs.openjdk.org/browse/JDK-8341346)); on Java 17 to 24 TLS
+sessions work, but the new password legitimation, which needs that secret, is not yet
+available (it will use BouncyCastle's TLS provider). CI builds on Java 17 and 25.
 
 ## Licence
 
