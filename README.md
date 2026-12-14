@@ -15,7 +15,8 @@ reads and writes data blocks (single and multi-item), lists data blocks and legi
 TLS sessions with a password (legacy and new; the new one needs JDK 25, or BouncyCastle
 on Java 17 to 24). It browses the tags of data blocks and the native areas
 (`browse()`, from the type-info container), and reads and writes them by name
-(`readTags`, `writeTags`) or by LID path (`readSymbolicMulti`, `writeSymbolicMulti`),
+(`readTags`, `writeTags`; `refreshCachesIfProgramChanged` rebrowses after a download, and
+`autoRefreshTags(true)` checks on an unknown name or a failed read) or by LID path (`readSymbolicMulti`, `writeSymbolicMulti`),
 and as Java values (`readValue`, `writeValue`): numbers, strings, `java.time` dates, times
 and durations, and whole structs, arrays and DTLs as maps, lists and `LocalDateTime`s
 (`Values`, checked against s7commplus `values`). It reads the properties TIA Portal shows

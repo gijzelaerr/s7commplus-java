@@ -44,6 +44,7 @@ class EmulatorTest {
         final Process process;
         final int port;
         final Path certificate;
+        private BufferedReader output;
 
         Emulator(String... arguments) throws IOException {
             List<String> command = new ArrayList<>();
@@ -60,6 +61,7 @@ class EmulatorTest {
             }
             process = started;
             BufferedReader out = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8));
+            output = out;
             String portLine = out.readLine();
             String certLine = out.readLine();
             if (portLine == null || certLine == null) {
@@ -97,6 +99,13 @@ class EmulatorTest {
             Client client = new Client();
             client.connect("127.0.0.1", port, options, password, username);
             return client;
+        }
+
+        /** Runs one of emulator.py's stdin commands (it changes the program as a download would). */
+        void command(String line) throws IOException {
+            process.getOutputStream().write((line + "\n").getBytes(StandardCharsets.UTF_8));
+            process.getOutputStream().flush();
+            assertEquals("ok", output.readLine(), line);
         }
 
         @Override
@@ -517,6 +526,43 @@ class EmulatorTest {
         try (Emulator emulator = new Emulator("--sessionkey", "00:0448ACCBD5A0BFD2"); Client client = emulator.connect()) {
             assertEquals("00:0448ACCBD5A0BFD2", client.sessionKeyFingerprint());
             assertTrue(client.sessionId() != 0);
+        }
+    }
+
+    @Test
+    void refreshCachesWhenTheProgramChanges() throws Exception {
+        try (Emulator emulator = new Emulator("--browse"); Client client = emulator.connect()) {
+            // without a catalog it browses one
+            assertTrue(client.refreshCachesIfProgramChanged());
+            // the emulator does not answer the EXPLORE of a type-info object's time, which counts as
+            // a change once for each of DB6 and DB41; then they are checked by the block list only
+            assertTrue(client.refreshCachesIfProgramChanged());
+            assertTrue(client.refreshCachesIfProgramChanged());
+            assertFalse(client.refreshCachesIfProgramChanged());
+            assertFalse(client.refreshCachesIfProgramChanged());
+            emulator.command("add-db 9 16"); // the data-block list changes, as after a download
+            assertTrue(client.refreshCachesIfProgramChanged());
+            assertFalse(client.refreshCachesIfProgramChanged());
+            assertArrayEquals(new byte[2], client.readTag("DB6.count"));
+        }
+    }
+
+    @Test
+    void autoRefreshTagsChecksOnAnUnknownName() throws Exception {
+        try (Emulator emulator = new Emulator("--browse"); Client client = emulator.connect()) {
+            while (client.refreshCachesIfProgramChanged()) {
+                // settle the type-info objects the emulator does not answer
+            }
+            emulator.command("add-db 9 16");
+            // off: an unknown name raises without a check
+            assertThrows(S7CommPlusException.UnknownTagException.class, () -> client.readTags(List.of("DB6.nope")));
+            client.autoRefreshTags(true);
+            assertTrue(client.autoRefreshTags());
+            // on: the check runs and refreshes the catalog; the name is still unknown
+            assertThrows(S7CommPlusException.UnknownTagException.class, () -> client.readTags(List.of("DB6.nope")));
+            assertFalse(client.refreshCachesIfProgramChanged()); // already refreshed
+            assertEquals(List.of(), client.readTags(List.of()));
+            assertArrayEquals(new byte[2], client.readTags(List.of("DB6.count")).get(0));
         }
     }
 

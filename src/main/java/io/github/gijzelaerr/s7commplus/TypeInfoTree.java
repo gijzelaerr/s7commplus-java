@@ -368,6 +368,47 @@ public final class TypeInfoTree {
         return parseObjectList(new Cursor(data, offset));
     }
 
+    /**
+     * One attribute of the object {@code relationId} in an EXPLORE reply, or null when the PLC
+     * reported an error, the object or attribute is absent, or the reply does not parse (as
+     * s7commplus {@code find_object_attribute}: the first 8 object starts are tried).
+     */
+    static byte[] findObjectAttribute(byte[] reply, long relationId, long attributeId) {
+        int offset;
+        try {
+            Vlq.Decoded returnValue = Vlq.decodeUInt32(reply, 0);
+            if (returnValue.value() != 0) {
+                return null;
+            }
+            offset = returnValue.consumed();
+        } catch (DecodeException | RuntimeException e) {
+            return null;
+        }
+        for (int candidate = 0; candidate < 8; candidate++) {
+            while (offset < reply.length && (reply[offset] & 0xff) != Protocol.Element.START_OF_OBJECT) {
+                offset++;
+            }
+            if (offset >= reply.length) {
+                break;
+            }
+            java.util.Deque<PObject> pending = new java.util.ArrayDeque<>();
+            try {
+                pending.addAll(parseObjects(reply, offset));
+            } catch (DecodeException | RuntimeException | StackOverflowError e) {
+                pending.clear();
+            }
+            while (!pending.isEmpty()) {
+                PObject obj = pending.removeLast();
+                if (obj.relationId == relationId && obj.attributes.containsKey(attributeId)) {
+                    return obj.attributes.get(attributeId);
+                }
+                pending.addAll(obj.objects);
+            }
+            offset++;
+        }
+        return null;
+    }
+
     /** Where the object starting at {@code offset} ends (s7commplus {@code typeinfo.parse_object}). */
     static int skipObject(byte[] data, int offset) throws DecodeException {
         Cursor in = new Cursor(data, offset);
