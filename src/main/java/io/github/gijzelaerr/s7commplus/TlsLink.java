@@ -42,7 +42,7 @@ import javax.net.ssl.X509TrustManager;
  * JDK 25 (JDK-8341346); on older JDKs the secret is unavailable and only the legacy legitimation
  * works.
  */
-final class TlsLink implements Link {
+final class TlsLink implements SecureLink {
     private static final Logger LOG = Logger.getLogger(TlsLink.class.getName());
     static final String OMS_LABEL = "EXPERIMENTAL_OMS";
     static final int OMS_LENGTH = 32;
@@ -69,7 +69,10 @@ final class TlsLink implements Link {
         appIn.flip();
     }
 
-    static TlsLink start(IsoTcpTransport transport, TlsOptions options, String host, int port) throws IOException {
+    static SecureLink start(IsoTcpTransport transport, TlsOptions options, String host, int port) throws IOException {
+        if (useBouncyCastle(options)) {
+            return BcTlsLink.start(transport, options);
+        }
         SSLEngine engine;
         try {
             engine = context(options).createSSLEngine(host, port);
@@ -113,6 +116,42 @@ final class TlsLink implements Link {
         return link;
     }
 
+    static final String BC_TLS_CLASS = "org.bouncycastle.tls.TlsClientProtocol";
+    static final String BC_CRYPTO_CLASS = "org.bouncycastle.crypto.digests.SHA256Digest";
+
+    /** Whether the JDK's own TLS exports keying material (JDK 25 and later). */
+    static boolean jdkExportsKeyingMaterial() {
+        try {
+            javax.net.ssl.ExtendedSSLSession.class.getMethod("exportKeyingMaterialData", String.class, byte[].class, int.class);
+            return true;
+        } catch (NoSuchMethodException e) {
+            return false;
+        }
+    }
+
+    /** Whether BouncyCastle's TLS ({@code bctls-jdk18on} with {@code bcprov-jdk18on}) is on the class path. */
+    static boolean bouncyCastleAvailable() {
+        try {
+            Class.forName(BC_TLS_CLASS);
+            Class.forName(BC_CRYPTO_CLASS);
+            return true;
+        } catch (ClassNotFoundException | LinkageError e) {
+            return false;
+        }
+    }
+
+    /**
+     * Whether a session runs on BouncyCastle's TLS: when asked to, or by default when the JDK
+     * cannot export keying material and BouncyCastle is there, unless a client certificate is
+     * configured (which only the JDK path supports).
+     */
+    static boolean useBouncyCastle(TlsOptions options) {
+        if (options.bouncyCastle != null) {
+            return options.bouncyCastle;
+        }
+        return options.clientCertificate == null && !jdkExportsKeyingMaterial() && bouncyCastleAvailable();
+    }
+
     private static SSLContext context(TlsOptions options) throws GeneralSecurityException, IOException {
         SSLContext context = SSLContext.getInstance("TLS");
         KeyManager[] keyManagers = null;
@@ -125,7 +164,12 @@ final class TlsLink implements Link {
             factory.init(store, new char[0]);
             keyManagers = factory.getKeyManagers();
         }
-        TrustManager[] trustManagers;
+        context.init(keyManagers, new TrustManager[] {trustManager(options)}, null);
+        return context;
+    }
+
+    /** The PLC certificate check: against the CA file, or none (the pin, if set, is checked after the handshake). */
+    static X509TrustManager trustManager(TlsOptions options) throws GeneralSecurityException, IOException {
         if (options.caCertificates != null) {
             KeyStore store = KeyStore.getInstance("PKCS12");
             store.load(null, null);
@@ -135,15 +179,31 @@ final class TlsLink implements Link {
             }
             TrustManagerFactory factory = TrustManagerFactory.getInstance(TrustManagerFactory.getDefaultAlgorithm());
             factory.init(store);
-            trustManagers = factory.getTrustManagers();
-        } else {
-            if (options.pinnedFingerprint == null) {
-                LOG.warning("TLS without a CA or a pinned fingerprint: the PLC certificate is not verified");
+            for (TrustManager manager : factory.getTrustManagers()) {
+                if (manager instanceof X509TrustManager) {
+                    return (X509TrustManager) manager;
+                }
             }
-            trustManagers = new TrustManager[] {new AcceptingTrustManager()};
+            throw new GeneralSecurityException("No X.509 trust manager");
         }
-        context.init(keyManagers, trustManagers, null);
-        return context;
+        if (options.pinnedFingerprint == null) {
+            LOG.warning("TLS without a CA or a pinned fingerprint: the PLC certificate is not verified");
+        }
+        return new AcceptingTrustManager();
+    }
+
+    /** Raises unless the peer certificate matches the pin, when one is set. */
+    static void checkPin(TlsOptions options, byte[] peerFingerprint) throws S7CommPlusException {
+        if (options.pinnedFingerprint == null) {
+            return;
+        }
+        if (peerFingerprint == null) {
+            throw new S7CommPlusException("PLC did not present a TLS certificate to pin");
+        }
+        if (!MessageDigest.isEqual(peerFingerprint, options.pinnedFingerprint)) {
+            throw new S7CommPlusException("PLC TLS certificate does not match the pinned fingerprint (expected "
+                    + ByteWriter.hex(options.pinnedFingerprint) + ", got " + ByteWriter.hex(peerFingerprint) + ")");
+        }
     }
 
     /** Accepts any certificate; the fingerprint pin, if set, is checked after the handshake. */
@@ -285,34 +345,24 @@ final class TlsLink implements Link {
         } catch (javax.net.ssl.SSLPeerUnverifiedException | java.security.cert.CertificateEncodingException e) {
             peerFingerprint = null;
         }
-        if (options.pinnedFingerprint != null) {
-            if (peerFingerprint == null) {
-                throw new S7CommPlusException("PLC did not present a TLS certificate to pin");
-            }
-            if (!MessageDigest.isEqual(peerFingerprint, options.pinnedFingerprint)) {
-                throw new S7CommPlusException("PLC TLS certificate does not match the pinned fingerprint (expected "
-                        + ByteWriter.hex(options.pinnedFingerprint) + ", got " + ByteWriter.hex(peerFingerprint) + ")");
-            }
-        }
+        checkPin(options, peerFingerprint);
         if (!"TLSv1.3".equals(session.getProtocol())) {
             LOG.warning("OMS exporter derivation needs TLS 1.3 (session is " + session.getProtocol() + ")");
             return;
         }
         omsSecret = exportKeyingMaterial(session);
         if (omsSecret == null) {
-            LOG.warning("This JDK cannot export TLS keying material (JDK 25 or later can): the new password "
-                    + "legitimation is unavailable on this session");
+            LOG.warning("This JDK cannot export TLS keying material (JDK 25 or later can, or BouncyCastle's bctls-jdk18on "
+                    + "on the class path): the new password legitimation is unavailable on this session");
         }
     }
 
-    /** Whether this JDK exports TLS keying material (JDK 25 and later), which the new legitimation needs. */
+    /**
+     * Whether the new legitimation can work here: the JDK exports TLS keying material (JDK 25 and
+     * later), or BouncyCastle's JSSE provider is on the class path.
+     */
     public static boolean keyingMaterialExportSupported() {
-        try {
-            javax.net.ssl.ExtendedSSLSession.class.getMethod("exportKeyingMaterialData", String.class, byte[].class, int.class);
-            return true;
-        } catch (NoSuchMethodException e) {
-            return false;
-        }
+        return jdkExportsKeyingMaterial() || bouncyCastleAvailable();
     }
 
     /** The RFC 8446 exporter for the OMS label, through JDK 25's ExtendedSSLSession, or null. */
@@ -330,11 +380,13 @@ final class TlsLink implements Link {
         }
     }
 
-    byte[] omsSecret() {
+    @Override
+    public byte[] omsSecret() {
         return omsSecret == null ? null : omsSecret.clone();
     }
 
-    byte[] peerFingerprint() {
+    @Override
+    public byte[] peerFingerprint() {
         return peerFingerprint == null ? null : peerFingerprint.clone();
     }
 

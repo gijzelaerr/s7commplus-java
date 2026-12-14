@@ -12,6 +12,7 @@ public final class TlsOptions {
     Path clientCertificate;
     Path clientKey;
     byte[] pinnedFingerprint;
+    Boolean bouncyCastle;
 
     /** PEM file of the CA certificates the PLC's certificate must chain to. */
     public TlsOptions caCertificates(Path pem) {
@@ -33,6 +34,17 @@ public final class TlsOptions {
             throw new IllegalArgumentException("A certificate fingerprint is 32 bytes of hex (SHA-256)");
         }
         pinnedFingerprint = digest;
+        return this;
+    }
+
+    /**
+     * Whether to run TLS on BouncyCastle's TLS API instead of the JDK's. By default it is used only
+     * when the JDK cannot export TLS keying material (before JDK 25), no client certificate is set
+     * and {@code bctls-jdk18on} is on the class path: the new password legitimation needs that
+     * exporter. BouncyCastle's JSSE provider is not used, as it cannot export it either.
+     */
+    public TlsOptions bouncyCastle(boolean use) {
+        bouncyCastle = use;
         return this;
     }
 }

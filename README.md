@@ -12,7 +12,8 @@ handshake that S7-1200 before FW V4.3 and S7-1500 before FW V2.9 require (V3 fra
 sealed with HMAC-SHA256, IntegrityIds, key renewal every 25 minutes, the post-handshake
 password legitimation, and probing of the bundled keys when a PLC advertises none). It
 reads and writes data blocks (single and multi-item), lists data blocks and legitimates
-TLS sessions with a password (legacy and new, the new one on JDK 25 or later). Not yet:
+TLS sessions with a password (legacy and new; the new one needs JDK 25, or BouncyCastle
+on Java 17 to 24). Not yet:
 symbolic access, subscriptions and alarms. It has been tested against the Python
 s7commplus emulator only, never a real PLC. Do not connect this to production equipment:
 test only against an isolated, non-safety-critical controller.
@@ -63,10 +64,24 @@ s7commplus until each is fixed.
 ## TLS
 
 S7CommPlus V2 and V3 derive a session secret with the TLS 1.3 exporter (label
-`EXPERIMENTAL_OMS`). The JDK can export keying material from JDK 25
-([JDK-8341346](https://bugs.openjdk.org/browse/JDK-8341346)); on Java 17 to 24 TLS
-sessions work, but the new password legitimation, which needs that secret, is not yet
-available (it will use BouncyCastle's TLS provider). CI builds on Java 17 and 25.
+`EXPERIMENTAL_OMS`), which the new password legitimation needs. The JDK can export
+keying material from JDK 25 ([JDK-8341346](https://bugs.openjdk.org/browse/JDK-8341346)).
+On Java 17 to 24, add BouncyCastle's TLS library, an optional dependency:
+
+```xml
+<dependency>
+  <groupId>org.bouncycastle</groupId>
+  <artifactId>bctls-jdk18on</artifactId>
+  <version>1.87</version>
+</dependency>
+```
+
+With it on the class path, TLS sessions without a client certificate run on
+BouncyCastle's own TLS API, which exports the secret when the handshake completes
+(BouncyCastle's JSSE provider cannot export it before JDK 25 either).
+`TlsOptions.bouncyCastle(true|false)` forces the choice. Without it, TLS sessions and
+the legacy legitimation still work. CI builds on Java 17 and 25 and runs the
+BouncyCastle path on both.
 
 ## Licence
 

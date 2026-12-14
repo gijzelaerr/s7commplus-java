@@ -77,9 +77,17 @@ class EmulatorTest {
         }
 
         Client connect(String password, String username) throws IOException {
+            return connect(password, username, null);
+        }
+
+        Client connect(String password, String username, Boolean bouncyCastle) throws IOException {
             Connection.Options options = new Connection.Options().timeout(5000).sessionKeyKey2ForTesting(KEY2);
             if (certificate != null) {
-                options.tls(new TlsOptions().caCertificates(certificate));
+                TlsOptions tls = new TlsOptions().caCertificates(certificate);
+                if (bouncyCastle != null) {
+                    tls.bouncyCastle(bouncyCastle);
+                }
+                options.tls(tls);
             }
             Client client = new Client();
             client.connect("127.0.0.1", port, options, password, username);
@@ -205,18 +213,42 @@ class EmulatorTest {
     @Test
     void newLegitimation() throws Exception {
         Assumptions.assumeTrue(TlsLink.keyingMaterialExportSupported(), "this JDK cannot export TLS keying material");
+        newLegitimation(null);
+    }
+
+    @Test
+    void newLegitimationOnBouncyCastle() throws Exception {
+        newLegitimation(true);
+    }
+
+    @Test
+    void tlsOnBouncyCastleChecksTheCertificate() throws Exception {
+        try (Emulator emulator = new Emulator("--version", "2", "--tls")) {
+            Connection.Options options = new Connection.Options().timeout(5000)
+                .tls(new TlsOptions().bouncyCastle(true).pinnedFingerprint("00".repeat(32)));
+            Client client = new Client();
+            S7CommPlusException e = assertThrows(S7CommPlusException.class, () -> client.connect("127.0.0.1", emulator.port, options, null, ""));
+            assertTrue(e.getMessage().contains("fingerprint"), e.getMessage());
+            try (Client ok = emulator.connect(null, "", true)) {
+                assertArrayEquals(range(0, 4), ok.dbRead(1, 0, 4));
+            }
+        }
+    }
+
+    private void newLegitimation(Boolean bouncyCastle) throws Exception {
         for (String username : List.of("", "admin")) {
             String[] arguments = {
-                "--version", "2", "--tls", "--device", NEW_DEVICE, "--protection-level", "4", "--password", "sécret",
+                "--version", "2", "--tls", "--device", NEW_DEVICE, "--protection-level", "4", "--password-hex",
+                java.util.HexFormat.of().formatHex("sécret".getBytes(java.nio.charset.StandardCharsets.UTF_8)),
                 "--username", username
             };
             try (Emulator emulator = new Emulator(arguments)) {
-                try (Client client = emulator.connect()) {
+                try (Client client = emulator.connect(null, "", bouncyCastle)) {
                     assertEquals(4L, client.protectionLevel());
                     client.authenticate("sécret", username);
                     assertEquals(0L, client.protectionLevel());
                 }
-                try (Client client = emulator.connect()) {
+                try (Client client = emulator.connect(null, "", bouncyCastle)) {
                     assertThrows(S7CommPlusException.AuthenticationException.class, () -> client.authenticate("wrong", username));
                     assertEquals(4L, client.protectionLevel());
                 }
