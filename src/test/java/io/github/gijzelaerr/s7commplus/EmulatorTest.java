@@ -357,6 +357,40 @@ class EmulatorTest {
         }
     }
 
+    private static void cpuControl(Client client) throws Exception {
+        assertEquals("RUN", client.getCpuState());
+        PlcInfo.Identification id = client.readIdentification();
+        // The identification integration/emulator.py's s7commplus emulator reports.
+        assertEquals(new PlcInfo.Identification("6ES7 215-1AG40-0XB0", "S C-EMULATOR0001", 5, "V4.2.0", "Plant", "Location",
+                "2026-01-01 00:00", "Emulator", "PLC_1"), id);
+        java.time.Instant time = java.time.Instant.parse("2026-01-02T03:04:05.123456789Z");
+        client.setPlcTime(time);
+        assertEquals(time, client.getPlcTime());
+        client.setPlcOperatingState(PlcInfo.STOP, 5000);
+        assertEquals("STOP", client.getCpuState());
+        client.setPlcOperatingState(PlcInfo.RUN, 5000);
+        assertEquals("RUN", client.getCpuState());
+        assertThrows(UnsupportedOperationException.class, () -> client.setPlcOperatingState(PlcInfo.RESET_RETENTIVE, 0));
+        assertThrows(IllegalArgumentException.class, () -> client.setPlcOperatingState(9, 0));
+    }
+
+    @Test
+    void cpuStateIdentificationAndClock() throws Exception {
+        try (Emulator emulator = new Emulator(); Client client = emulator.connect()) {
+            cpuControl(client);
+        }
+    }
+
+    @Test
+    void cpuStateIdentificationAndClockOnSessionKeyAndTls() throws Exception {
+        try (Emulator emulator = new Emulator("--sessionkey", "00:0448ACCBD5A0BFD2"); Client client = emulator.connect()) {
+            cpuControl(client);
+        }
+        try (Emulator emulator = new Emulator("--version", "2", "--tls"); Client client = emulator.connect()) {
+            cpuControl(client);
+        }
+    }
+
     @Test
     void newLegitimation() throws Exception {
         Assumptions.assumeTrue(TlsLink.keyingMaterialExportSupported(), "this JDK cannot export TLS keying material");
