@@ -22,7 +22,9 @@ and durations, and whole structs, arrays and DTLs as maps, lists and `LocalDateT
 for a block (`blockProperties`: sizes, times, title, comment, header, data block kind) and
 decompresses the zlib-compressed XML metadata PLCs send (`Blobs`, `exploreXml`); the 19 preset
 dictionaries in `zlib_dicts/` come from thomas-v2/S7CommPlusDriver under the LGPL-3.0 (see
-its `NOTICE-S7CommPlusDriver`). It creates data change subscriptions (`createSubscription`, `subscribeTags`) and
+its `NOTICE-S7CommPlusDriver`). It reads the comments TIA Portal keeps on variables, in
+every language, keyed by the names `browse()` returns (`getComments`, `Comments.find` falls
+back from an element to its array). It creates data change subscriptions (`createSubscription`, `subscribeTags`) and
 receives their notifications, replenishing credits, and reads the current alarms
 (`readAlarms`) or subscribes to alarm events (`createAlarmSubscription`,
 `receiveAlarmNotification`), with texts and associated values. It reads the CPU state,

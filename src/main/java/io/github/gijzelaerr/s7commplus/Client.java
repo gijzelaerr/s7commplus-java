@@ -332,6 +332,27 @@ public class Client implements AutoCloseable {
         throw new S7CommPlusException("No " + blockType + " numbered " + number);
     }
 
+
+    /** {@link #getComments(int, int)} with at most 1000000 comments and 64 levels. */
+    public Comments getComments() throws IOException {
+        return getComments(1_000_000, 64);
+    }
+
+    /**
+     * The comments typed in TIA Portal for every data block and process area, keyed by the names
+     * {@link #browse()} returns (s7commplus {@code get_comments}). One EXPLORE of the program
+     * fetches every block's name, interface and comments. Every member typed with a UDT or an FB
+     * gets a copy of that block's comments; the limits stop a program that expands without bound.
+     * Experimental; s7commplus verified it on S7-1200 and S7-1500 TLS sessions only.
+     *
+     * @throws S7CommPlusException if the PLC refuses the EXPLORE, the reply is malformed or the
+     *     comments exceed the limits
+     */
+    public Comments getComments(int maxComments, int maxDepth) throws IOException {
+        Comments.Collector collector = new Comments.Collector();
+        collector.add(explore(Protocol.Ids.NATIVE_THE_PLC_PROGRAM_RID, Comments.ATTRIBUTES));
+        return collector.resolve(maxComments, maxDepth);
+    }
     private BlockProperties blockProperties(long rid) throws IOException {
         byte[] reply = require().sendRequest(Protocol.Function.EXPLORE,
                 Requests.explorePayload(rid, BlockProperties.ATTRIBUTES), 5);

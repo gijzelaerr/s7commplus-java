@@ -16,11 +16,14 @@ S7-1500 --device, the client must probe the bundled S7-1500 keys, as for a CPU
 
 usage: emulator.py [--version 1|2|3] [--max-pdu N] [--tls] [--device S]
                    [--protection-level N] [--password P | --password-hex HEX] [--username U]
-                   [--sessionkey FINGERPRINT] [--browse]
+                   [--sessionkey FINGERPRINT] [--browse] [--comments]
 
 With --browse the emulator also serves DB6 with typed variables and DB41, the
 type information captured from an S7-1500 (integration/fixtures), for browse; its
 Bool arrays aBool and aBool2d also read and write by name.
+
+With --comments the emulator also serves DB2 and the TIA comment documents of
+integration/comment_documents.py, for get_comments.
 """
 
 import argparse
@@ -146,6 +149,7 @@ def main() -> None:
     parser.add_argument("--username", default="")
     parser.add_argument("--sessionkey")
     parser.add_argument("--browse", action="store_true")
+    parser.add_argument("--comments", action="store_true")
     parser.add_argument("--advertise", help="the fingerprint text CreateObject advertises, e.g. a bare family")
     args = parser.parse_args()
 
@@ -176,6 +180,11 @@ def main() -> None:
     server.register_raw_db(7, bytearray(4))
     if args.browse:
         register_browse_dbs(server)
+    if args.comments:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import comment_documents
+
+        comment_documents.register(server)
     with tempfile.TemporaryDirectory() as directory:
         if args.tls:
             cert_path, key_path = certificate(directory)
