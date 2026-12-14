@@ -16,11 +16,15 @@ S7-1500 --device, the client must probe the bundled S7-1500 keys, as for a CPU
 
 usage: emulator.py [--version 1|2|3] [--max-pdu N] [--tls] [--device S]
                    [--protection-level N] [--password P | --password-hex HEX] [--username U]
-                   [--sessionkey FINGERPRINT]
+                   [--sessionkey FINGERPRINT] [--browse]
+
+With --browse the emulator also serves DB6 with typed variables and DB41, the
+type information captured from an S7-1500 (integration/fixtures), for browse.
 """
 
 import argparse
 import datetime
+import importlib.util
 import ipaddress
 import os
 import sys
@@ -96,6 +100,31 @@ def certificate(directory: str) -> tuple[str, str]:
     return cert_path, key_path
 
 
+BROWSE_DB6 = {
+    "speed": ("LReal", 0),
+    "flag": ("Bool", 8, 5),
+    "name": ("String", 10),
+    "wide": ("WString", 266),
+    "small": ("USInt", 778),
+    "word": ("Word", 780),
+    "big": ("ULInt", 782),
+    "count": ("Int", 790),
+    "total": ("DInt", 792),
+    "ratio": ("Real", 796),
+}
+
+
+def register_browse_dbs(server: S7CommPlusServer) -> None:
+    server.register_db(6, BROWSE_DB6, size=800)
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures", "s7_1500_db_alltypes_std.py")
+    spec = importlib.util.spec_from_file_location("alltypes", path)
+    assert spec is not None and spec.loader is not None
+    alltypes = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(alltypes)
+    data = bytearray(alltypes.RAW_OFFSET) + bytearray(alltypes.RAW)
+    server.register_symbolic_db(41, data, 0x92000029, alltypes.EXPLORE_TYPE_INFO, {})
+
+
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--version", type=int, default=1)
@@ -108,6 +137,7 @@ def main() -> None:
     parser.add_argument("--password-hex")
     parser.add_argument("--username", default="")
     parser.add_argument("--sessionkey")
+    parser.add_argument("--browse", action="store_true")
     parser.add_argument("--advertise", help="the fingerprint text CreateObject advertises, e.g. a bare family")
     args = parser.parse_args()
 
@@ -136,6 +166,8 @@ def main() -> None:
     server.register_raw_db(1, bytearray(range(16)))
     server.register_raw_db(3, bytearray(i % 256 for i in range(256)))
     server.register_raw_db(7, bytearray(4))
+    if args.browse:
+        register_browse_dbs(server)
     with tempfile.TemporaryDirectory() as directory:
         if args.tls:
             cert_path, key_path = certificate(directory)

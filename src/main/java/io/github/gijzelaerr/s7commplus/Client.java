@@ -2,7 +2,10 @@ package io.github.gijzelaerr.s7commplus;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import io.github.gijzelaerr.s7commplus.sessionkey.PublicKeys;
 
 /**
@@ -20,7 +23,11 @@ import io.github.gijzelaerr.s7commplus.sessionkey.PublicKeys;
  * controller.
  */
 public class Client implements AutoCloseable {
+    /** The most items one GetMultiVariables or SetMultiVariables request carries (as s7commplus). */
+    public static final int MAX_ITEMS_PER_REQUEST = 50;
+
     private Connection connection;
+    private Map<String, Tag> catalog;
     private IsoTcpTransport.ConnectionType connectionType = IsoTcpTransport.ConnectionType.HMI;
 
     /** The COTP identity to present (HMI by default). */
@@ -241,9 +248,245 @@ public class Client implements AutoCloseable {
         return result;
     }
 
+    /** A symbolic item to read: an access area, its LID path and a symbol CRC (0: no layout check). */
+    public record SymbolicItem(long accessArea, List<Long> lids, long symbolCrc) {
+        public SymbolicItem {
+            lids = List.copyOf(lids);
+        }
+    }
+
+    /**
+     * A symbolic item to write: the value's big-endian bytes and the PValue datatype to send, as
+     * an array of that element type when {@code array}.
+     */
+    public record SymbolicWrite(long accessArea, List<Long> lids, byte[] data, int datatype, boolean array, long symbolCrc) {
+        public SymbolicWrite {
+            lids = List.copyOf(lids);
+            data = data.clone();
+        }
+
+        @Override
+        public byte[] data() {
+            return data.clone();
+        }
+
+        byte[] value() {
+            return array ? Requests.arrayValue(datatype, data) : Requests.typedValue(datatype, data);
+        }
+    }
+
+    /**
+     * Reads one variable by its LID path (symbolic access, for optimized data blocks and the
+     * native areas). Experimental, as in s7commplus.
+     */
+    public byte[] readSymbolic(long accessArea, List<Long> lids, long symbolCrc) throws IOException {
+        byte[] value = readSymbolicMulti(List.of(new SymbolicItem(accessArea, lids, symbolCrc))).get(0);
+        if (value == null) {
+            throw new S7CommPlusException("Symbolic read failed");
+        }
+        return value;
+    }
+
+    /**
+     * Reads several variables by their LID paths; an item the PLC could not read is null. More
+     * than {@link #MAX_ITEMS_PER_REQUEST} items go out in several requests, in order.
+     */
+    public List<byte[]> readSymbolicMulti(List<SymbolicItem> items) throws IOException {
+        Connection c = require();
+        List<byte[]> results = new ArrayList<>();
+        for (int start = 0; start < items.size(); start += MAX_ITEMS_PER_REQUEST) {
+            List<SymbolicItem> chunk = items.subList(start, Math.min(items.size(), start + MAX_ITEMS_PER_REQUEST));
+            List<Requests.Address> addresses = new ArrayList<>();
+            for (SymbolicItem item : chunk) {
+                addresses.add(Requests.symbolicAddress(item.accessArea(), item.lids(), item.symbolCrc()));
+            }
+            byte[] reply = c.sendRequest(Protocol.Function.GET_MULTI_VARIABLES, Requests.readPayload(addresses, c.qualifierVersion()), 4);
+            results.addAll(Replies.readValues(reply, chunk.size()));
+        }
+        return results;
+    }
+
+    /** Writes one variable by its LID path. */
+    public void writeSymbolic(SymbolicWrite write) throws IOException {
+        Map<Long, Long> errors = writeSymbolicMulti(List.of(write));
+        if (!errors.isEmpty()) {
+            throw new S7CommPlusException(String.format("Symbolic write failed: return value 0x%016X", errors.values().iterator().next()));
+        }
+    }
+
+    /**
+     * Writes several variables by their LID paths and returns the error of each item the PLC
+     * refused, by its position (0-based). More than {@link #MAX_ITEMS_PER_REQUEST} items go out
+     * in several requests, in order, so the batch is not atomic.
+     *
+     * @throws IllegalArgumentException if a value does not fit its datatype; nothing is sent
+     */
+    public Map<Long, Long> writeSymbolicMulti(List<SymbolicWrite> writes) throws IOException {
+        Connection c = require();
+        List<byte[]> values = new ArrayList<>();
+        for (SymbolicWrite write : writes) {
+            values.add(write.value());
+        }
+        Map<Long, Long> errors = new LinkedHashMap<>();
+        for (int start = 0; start < writes.size(); start += MAX_ITEMS_PER_REQUEST) {
+            int end = Math.min(writes.size(), start + MAX_ITEMS_PER_REQUEST);
+            List<Requests.Address> addresses = new ArrayList<>();
+            for (SymbolicWrite write : writes.subList(start, end)) {
+                addresses.add(Requests.symbolicAddress(write.accessArea(), write.lids(), write.symbolCrc()));
+            }
+            byte[] reply = c.sendRequest(Protocol.Function.SET_MULTI_VARIABLES,
+                    Requests.writePayload(addresses, values.subList(start, end), c.qualifierVersion()), 4);
+            Map<Long, Long> itemErrors = Replies.writeErrors(reply, end - start);
+            if (itemErrors == null) {
+                Replies.checkWrite(reply, end - start); // the PLC refused the request as a whole: raises
+                throw new S7CommPlusException("Symbolic write refused");
+            }
+            for (Map.Entry<Long, Long> error : itemErrors.entrySet()) {
+                errors.put(start + error.getKey() - 1, error.getValue());
+            }
+        }
+        return errors;
+    }
+
+    /**
+     * Lists every tag of the data blocks and native areas (s7commplus {@code browse()}): the data
+     * blocks, each one's type-info RID (a read of its LID 1), then an EXPLORE of the type-info
+     * container, combined into the symbol tree and flattened. Also refreshes the tag catalog the
+     * named reads and writes use. Experimental, as in s7commplus.
+     */
+    public List<Tag> browse() throws IOException {
+        List<TypeInfoTree.Node> roots = new ArrayList<>();
+        for (ProgramObject block : listDatablocks()) {
+            Long number = block.number();
+            if (number == null || number == 0 || block.rid() == 0) {
+                continue;
+            }
+            long typeInfoRid = typeInfoRid(block.rid());
+            if (typeInfoRid == 0) {
+                continue; // load-memory-only data block
+            }
+            roots.add(TypeInfoTree.Node.root(block.name(), block.rid(), typeInfoRid));
+        }
+        for (TypeInfoTree.ProcessArea area : TypeInfoTree.PROCESS_AREAS) {
+            roots.add(TypeInfoTree.Node.root(area.name(), area.accessRid(), area.typeInfoRid()));
+        }
+        byte[] reply = explore(Protocol.Ids.OBJECT_OMS_TYPE_INFO_CONTAINER, List.of());
+        TypeInfoTree.buildTree(roots, TypeInfoTree.extractTypeInfoObjects(reply));
+        List<Tag> tags = TypeInfoTree.flatten(roots);
+        Map<String, Tag> byName = new LinkedHashMap<>();
+        for (Tag tag : tags) {
+            if (byName.putIfAbsent(tag.name(), tag) != null) {
+                throw new S7CommPlusException("Duplicate symbolic tag name: " + tag.name());
+            }
+        }
+        catalog = byName;
+        return tags;
+    }
+
+    /** A data block's type-info RID: its LID 1 (0 when it has no readable value). */
+    private long typeInfoRid(long dbRid) throws IOException {
+        byte[] raw = readSymbolicMulti(List.of(new SymbolicItem(dbRid, List.of(1L), 0))).get(0);
+        if (raw == null || raw.length < 4) {
+            return 0;
+        }
+        return (raw[0] & 0xffL) << 24 | (raw[1] & 0xffL) << 16 | (raw[2] & 0xffL) << 8 | (raw[3] & 0xffL);
+    }
+
+    /** Drops the cached tag catalog, for example after a download changed the program. */
+    public void invalidateTagCatalog() {
+        catalog = null;
+    }
+
+    /** A tag by its browsed name, browsing first when there is no catalog yet. */
+    public Tag resolveTag(String name) throws IOException {
+        if (catalog == null || catalog.isEmpty()) {
+            browse();
+        }
+        Tag tag = catalog.get(name);
+        if (tag == null) {
+            throw new S7CommPlusException("Unknown symbolic tag: " + name);
+        }
+        return tag;
+    }
+
+    private List<Tag> resolveTags(Collection<String> names) throws IOException {
+        List<Tag> tags = new ArrayList<>();
+        for (String name : names) {
+            tags.add(resolveTag(name));
+        }
+        return tags;
+    }
+
+    /** Reads one tag by name: its raw big-endian bytes. */
+    public byte[] readTag(String name) throws IOException {
+        byte[] value = readTags(List.of(name)).get(0);
+        if (value == null) {
+            throw new S7CommPlusException("Symbolic read failed for " + name);
+        }
+        return value;
+    }
+
+    /**
+     * Reads tags by name; a tag the PLC could not read is null. Requests carry symbol CRC 0, as in
+     * s7commplus (real CPUs reject the browsed CRC).
+     */
+    public List<byte[]> readTags(List<String> names) throws IOException {
+        List<SymbolicItem> items = new ArrayList<>();
+        for (Tag tag : resolveTags(names)) {
+            items.add(new SymbolicItem(tag.accessArea(), tag.lids(), 0));
+        }
+        return readSymbolicMulti(items);
+    }
+
+    /** Writes one tag by name; see {@link #writeTags}. */
+    public void writeTag(String name, byte[] data) throws IOException {
+        Map<String, byte[]> one = new LinkedHashMap<>();
+        one.put(name, data);
+        Map<String, Long> errors = writeTags(one);
+        if (!errors.isEmpty()) {
+            throw new S7CommPlusException(String.format("Write of %s refused: return value 0x%016X", name, errors.get(name)));
+        }
+    }
+
+    /**
+     * Writes tags by name and returns the error of each tag the PLC refused. Each value is the
+     * tag's raw big-endian bytes in the layout {@link #readTags} returns: a STRING is
+     * {@code [max length, length, characters...]}, a WSTRING the same as big-endian UINTs, both
+     * padded to the declared length, and a DATE_AND_TIME its eight BCD bytes. A CHAR goes out as
+     * a USINT and a STRING, WSTRING or DATE_AND_TIME as an array, as s7commplus sends them.
+     *
+     * @throws IllegalArgumentException if a tag has no writable datatype or a value does not fit;
+     *     nothing is sent
+     */
+    public Map<String, Long> writeTags(Map<String, byte[]> values) throws IOException {
+        List<String> names = new ArrayList<>(values.keySet());
+        List<Tag> tags = resolveTags(names);
+        List<SymbolicWrite> writes = new ArrayList<>();
+        List<String> unsupported = new ArrayList<>();
+        for (int i = 0; i < tags.size(); i++) {
+            Tag tag = tags.get(i);
+            Softdatatype.Entry entry = Softdatatype.get(tag.softdatatype());
+            if (entry == null || entry.writeType() < 0) {
+                unsupported.add(tag.name());
+                continue;
+            }
+            writes.add(new SymbolicWrite(tag.accessArea(), tag.lids(), values.get(names.get(i)), entry.writeType(),
+                    entry.writeArray(), 0));
+        }
+        if (!unsupported.isEmpty()) {
+            throw new IllegalArgumentException("No S7CommPlus wire datatype mapping for: " + String.join(", ", unsupported));
+        }
+        Map<String, Long> errors = new LinkedHashMap<>();
+        for (Map.Entry<Long, Long> error : writeSymbolicMulti(writes).entrySet()) {
+            errors.put(names.get(error.getKey().intValue()), error.getValue());
+        }
+        return errors;
+    }
+
     /** Ends the session. */
     @Override
     public void close() {
+        catalog = null;
         if (connection != null) {
             connection.close();
             connection = null;

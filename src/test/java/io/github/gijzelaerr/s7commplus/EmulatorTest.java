@@ -12,7 +12,10 @@ import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Path;
 import java.util.ArrayList;
+import java.util.HexFormat;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
@@ -207,6 +210,91 @@ class EmulatorTest {
             try (Client client = emulator.connect("secret", "")) {
                 assertEquals(0L, client.protectionLevel());
             }
+        }
+    }
+
+    private static String browseLine(Tag tag) {
+        StringBuilder dims = new StringBuilder();
+        for (Tag.Dimension d : tag.arrayDimensions()) {
+            if (dims.length() > 0) {
+                dims.append(',');
+            }
+            dims.append(d.lowerBound()).append(':').append(d.elementCount());
+        }
+        return String.join("\t", tag.name(), tag.accessSequence(), tag.dataType(), Long.toString(tag.optAddress()),
+                Integer.toString(tag.optBitOffset()), Long.toString(tag.nonoptAddress()), Long.toString(tag.nonoptBitOffset()),
+                Long.toString(tag.symbolCrc()), Integer.toString(tag.stringLength()), dims.toString());
+    }
+
+    /** integration/browse.py's output: Python's browse() lines, then "--" and the read values. */
+    private static List<String> pythonBrowse(int port, List<String> read) throws Exception {
+        List<String> command = new ArrayList<>(List.of(System.getenv().getOrDefault("S7COMMPLUS_PYTHON", "python3"),
+                Path.of("integration", "browse.py").toString(), Integer.toString(port)));
+        if (!read.isEmpty()) {
+            command.add("--read");
+            command.addAll(read);
+        }
+        Process process = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        List<String> lines = new ArrayList<>();
+        try (BufferedReader out = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+            for (String line = out.readLine(); line != null; line = out.readLine()) {
+                lines.add(line);
+            }
+        }
+        assertTrue(process.waitFor(60, TimeUnit.SECONDS));
+        assertEquals(0, process.exitValue(), "browse.py failed");
+        return lines;
+    }
+
+    @Test
+    void browseMatchesPython() throws Exception {
+        try (Emulator emulator = new Emulator("--browse"); Client client = emulator.connect()) {
+            List<Tag> tags = client.browse();
+            List<String> names = new ArrayList<>();
+            List<String> ours = new ArrayList<>();
+            for (Tag tag : tags) {
+                names.add(tag.name());
+                ours.add(browseLine(tag));
+            }
+            List<String> theirs = pythonBrowse(emulator.port, names);
+            int separator = theirs.indexOf("--");
+            assertEquals(theirs.subList(0, separator), ours);
+            assertTrue(tags.size() > 70, "browse listed " + tags.size() + " tags");
+            assertTrue(names.contains("DB41.aBool2d[2,4]") && names.contains("DB6.wide"), names.toString());
+
+            List<byte[]> values = client.readTags(names);
+            List<String> ourValues = new ArrayList<>();
+            for (byte[] value : values) {
+                ourValues.add(value == null ? "-" : HexFormat.of().formatHex(value));
+            }
+            assertEquals(theirs.subList(separator + 1, theirs.size()), ourValues);
+        }
+    }
+
+    @Test
+    void writeTagsRoundTrip() throws Exception {
+        try (Emulator emulator = new Emulator("--browse"); Client client = emulator.connect()) {
+            Tag count = client.resolveTag("DB6.count");
+            assertEquals("INT", count.dataType());
+            assertEquals(0x8a0e0006L, count.accessArea());
+            Map<String, byte[]> values = new LinkedHashMap<>();
+            values.put("DB6.count", new byte[] {(byte) 0xff, (byte) 0x9c});
+            values.put("DB6.total", new byte[] {0x00, 0x01, (byte) 0xe2, 0x40});
+            values.put("DB6.ratio", new byte[] {0x3f, (byte) 0xc0, 0, 0});
+            values.put("DB6.big", new byte[] {(byte) 0x80, 0, 0, 0, 0, 0, 0, 1});
+            byte[] text = new byte[256];
+            text[0] = (byte) 254;
+            text[1] = 2;
+            text[2] = 'h';
+            text[3] = 'i';
+            values.put("DB6.name", text);
+            assertTrue(client.writeTags(values).isEmpty());
+            for (Map.Entry<String, byte[]> entry : values.entrySet()) {
+                assertArrayEquals(entry.getValue(), client.readTag(entry.getKey()), entry.getKey());
+            }
+            assertArrayEquals(new byte[] {(byte) 0xff, (byte) 0x9c}, client.dbRead(6, 790, 2));
+            assertThrows(IllegalArgumentException.class, () -> client.writeTag("DB6.count", new byte[] {1}));
+            assertThrows(S7CommPlusException.class, () -> client.readTag("DB6.missing"));
         }
     }
 
