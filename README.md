@@ -18,7 +18,11 @@ on Java 17 to 24). It browses the tags of data blocks and the native areas
 (`readTags`, `writeTags`) or by LID path (`readSymbolicMulti`, `writeSymbolicMulti`),
 and as Java values (`readValue`, `writeValue`): numbers, strings, `java.time` dates, times
 and durations, and whole structs, arrays and DTLs as maps, lists and `LocalDateTime`s
-(`Values`, checked against s7commplus `values`). It creates data change subscriptions (`createSubscription`, `subscribeTags`) and
+(`Values`, checked against s7commplus `values`). It reads the properties TIA Portal shows
+for a block (`blockProperties`: sizes, times, title, comment, header, data block kind) and
+decompresses the zlib-compressed XML metadata PLCs send (`Blobs`, `exploreXml`); the 19 preset
+dictionaries in `zlib_dicts/` come from thomas-v2/S7CommPlusDriver under the LGPL-3.0 (see
+its `NOTICE-S7CommPlusDriver`). It creates data change subscriptions (`createSubscription`, `subscribeTags`) and
 receives their notifications, replenishing credits, and reads the current alarms
 (`readAlarms`) or subscribes to alarm events (`createAlarmSubscription`,
 `receiveAlarmNotification`), with texts and associated values. It reads the CPU state,

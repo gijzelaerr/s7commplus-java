@@ -255,6 +255,90 @@ public class Client implements AutoCloseable {
         return result;
     }
 
+    /**
+     * EXPLOREs an object and decompresses the first zlib stream in the reply (s7commplus
+     * {@code explore_xml}): the XML metadata of a block or the program. Experimental.
+     *
+     * @return the document, or null when the reply holds no zlib stream that decodes
+     */
+    public String exploreXml(long exploreId, List<Long> attributes) throws IOException {
+        return Blobs.findAndDecompress(explore(exploreId, attributes));
+    }
+
+    private static final List<String> BLOCK_TYPES = List.of("DB", "FB", "FC", "OB");
+
+    private static void checkBlockType(String blockType) {
+        if (!BLOCK_TYPES.contains(blockType)) {
+            throw new IllegalArgumentException("Block type " + blockType + " is not one of DB, FB, FC, OB");
+        }
+    }
+
+    /** {@link #blockProperties(String, String)} of a data block. */
+    public BlockProperties blockProperties(String name) throws IOException {
+        return blockProperties(name, "DB");
+    }
+
+    /** {@link #blockProperties(int, String)} of a data block. */
+    public BlockProperties blockProperties(int number) throws IOException {
+        return blockProperties(number, "DB");
+    }
+
+    /**
+     * The properties TIA Portal shows for a block given by name (s7commplus
+     * {@code block_properties}): sizes, times, title, comment, header and, for a data block, its
+     * kind. Looks the block up with {@link #programObjects()} first, then sends one EXPLORE of it.
+     * An OB is found only if its class is a program-cycle (2647) or cyclic-interrupt (2640) OB.
+     * Experimental; s7commplus verified it on S7-1500 only.
+     *
+     * @param blockType {@code DB}, {@code FB}, {@code FC} or {@code OB}
+     * @throws IllegalArgumentException if the block type is not one of those
+     * @throws S7CommPlusException if no such block exists, or the reply is malformed or an error
+     */
+    public BlockProperties blockProperties(String name, String blockType) throws IOException {
+        checkBlockType(blockType);
+        for (ProgramObject object : programObjects()) {
+            boolean match = blockType.equals("DB") ? object.isDatablock()
+                    : blockType.equals(BlockProperties.BLOCK_TYPES.get(object.classId()));
+            if (match && name.equals(object.name())) {
+                return blockProperties(object.rid());
+            }
+        }
+        throw new S7CommPlusException("No " + (blockType.equals("DB") ? "data block" : blockType) + " named " + name);
+    }
+
+    /**
+     * The properties of a block given by number; see {@link #blockProperties(String, String)}. A
+     * data block's RID is built from its number; an FB, FC or OB is looked up first, as FBs sit
+     * in more than one RID area.
+     *
+     * @throws IllegalArgumentException if the block type is not DB, FB, FC or OB, or the number
+     *     is not 1 to 65535
+     */
+    public BlockProperties blockProperties(int number, String blockType) throws IOException {
+        checkBlockType(blockType);
+        if (number < 1 || number > 0xffff) {
+            throw new IllegalArgumentException(
+                    (blockType.equals("DB") ? "Data block" : blockType) + " number " + number + " is not 1 to 65535");
+        }
+        if (blockType.equals("DB")) {
+            return blockProperties(Protocol.Ids.DB_ACCESS_AREA_BASE | number);
+        }
+        for (ProgramObject object : programObjects()) {
+            if (blockType.equals(BlockProperties.BLOCK_TYPES.get(object.classId())) && object.blockNumber() != null
+                    && object.blockNumber() == number) {
+                return blockProperties(object.rid());
+            }
+        }
+        throw new S7CommPlusException("No " + blockType + " numbered " + number);
+    }
+
+    private BlockProperties blockProperties(long rid) throws IOException {
+        byte[] reply = require().sendRequest(Protocol.Function.EXPLORE,
+                Requests.explorePayload(rid, BlockProperties.ATTRIBUTES), 5);
+        Replies.checkReturnValue(reply, String.format("Block properties of 0x%08X", rid));
+        return BlockProperties.parse(reply, rid);
+    }
+
     /** A symbolic item to read: an access area, its LID path and a symbol CRC (0: no layout check). */
     public record SymbolicItem(long accessArea, List<Long> lids, long symbolCrc) {
         public SymbolicItem {

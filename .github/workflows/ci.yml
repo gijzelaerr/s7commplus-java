@@ -41,6 +41,15 @@ jobs:
           python-version: "3.13"
       - name: Install the Python s7commplus emulator at EMULATOR_PIN
         run: python -m pip install "s7commplus @ git+https://github.com/gijzelaerr/s7commplus@$(cat EMULATOR_PIN)"
+      # Maven Central answers bursts of downloads with 429 Too Many Requests: fetch the
+      # plugins and dependencies first, retrying after a pause.
+      - name: Download Maven plugins and dependencies
+        run: |
+          for attempt in 1 2 3; do
+            mvn -B -q dependency:go-offline && exit 0
+            sleep $((attempt * 30))
+          done
+          exit 1
       - name: Build, unit tests and the client against the emulator
         env:
           S7COMMPLUS_PYTHON: python

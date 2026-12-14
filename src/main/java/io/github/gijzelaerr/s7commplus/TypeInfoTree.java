@@ -363,6 +363,13 @@ public final class TypeInfoTree {
         return obj;
     }
 
+    /** Where the object starting at {@code offset} ends (s7commplus {@code typeinfo.parse_object}). */
+    static int skipObject(byte[] data, int offset) throws DecodeException {
+        Cursor in = new Cursor(data, offset);
+        parseObject(in, 0);
+        return in.offset;
+    }
+
     private static List<PObject> parseObjectList(Cursor in) throws DecodeException {
         List<PObject> objects = new ArrayList<>();
         while (in.offset < in.data.length && (in.data[in.offset] & 0xff) == START_OF_OBJECT) {

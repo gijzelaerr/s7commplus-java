@@ -1,0 +1,3 @@
+# Byte-exact data: the preset dictionaries are matched by Adler-32, so no CRLF conversion.
+src/main/resources/** -text
+src/test/resources/** -text
