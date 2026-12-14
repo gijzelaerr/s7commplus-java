@@ -4,7 +4,9 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.util.HashMap;
 import java.util.Locale;
+import java.util.Map;
 
 /**
  * Password legitimation: the replies a client reads (challenge, protection level) and the
@@ -125,6 +127,56 @@ public final class Legitimation {
             }
         }
         return null;
+    }
+
+    /**
+     * (SystemOMS, ProjectOMS) of a ServerSessionVersion struct: elements 315 and 316, read by
+     * walking the struct at its element boundaries. Null when it has no readable SystemOMS (a
+     * bare UDInt ServerSessionVersion); the second entry is null when element 316 is absent,
+     * which is not the same as an explicit 0 (no project loaded).
+     */
+    public static long[] sessionOmsVersion(byte[] raw) {
+        Map<Long, Long> elements = new HashMap<>();
+        if (raw == null || raw.length < 2 || (raw[1] & 0xff) != DataType.STRUCT) {
+            return null;
+        }
+        int offset = 6; // flags, datatype, 4-byte struct id
+        try {
+            while (offset < raw.length) {
+                Vlq.Decoded key = Vlq.decodeUInt32(raw, offset);
+                offset += key.consumed();
+                if (key.value() == 0 || offset + 2 > raw.length) {
+                    break;
+                }
+                int flags = raw[offset] & 0xff;
+                int datatype = raw[offset + 1] & 0xff;
+                int valueStart = offset + 2;
+                if ((flags & 0x10) != 0) {
+                    break;
+                }
+                Vlq.Decoded first = Vlq.decodeUInt32(raw, valueStart);
+                if (datatype == DataType.UDINT) {
+                    elements.put(key.value(), first.value());
+                    offset = valueStart + first.consumed();
+                } else if (datatype == DataType.WSTRING || datatype == DataType.BLOB || datatype == DataType.S7STRING) {
+                    long end = valueStart + first.consumed() + first.value();
+                    if (end > raw.length) {
+                        break;
+                    }
+                    offset = (int) end;
+                } else {
+                    break;
+                }
+            }
+        } catch (DecodeException | RuntimeException e) {
+            // keep what decoded before the damage
+        }
+        Long system = elements.get(315L);
+        if (system == null) {
+            return null;
+        }
+        Long project = elements.get(316L);
+        return project == null ? new long[] {system} : new long[] {system, project};
     }
 
     private static boolean isAsciiSpace(int c) {
