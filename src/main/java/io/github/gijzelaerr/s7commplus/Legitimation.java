@@ -1,0 +1,213 @@
+package io.github.gijzelaerr.s7commplus;
+
+import java.nio.ByteBuffer;
+import java.nio.charset.CharacterCodingException;
+import java.nio.charset.CodingErrorAction;
+import java.nio.charset.StandardCharsets;
+import java.util.Locale;
+
+/**
+ * Password legitimation: the replies a client reads (challenge, protection level) and the
+ * exchange a PLC's firmware expects, as lean-s7commplus {@code Legitimation.lean} and
+ * {@code TlsLegitimation.lean} define them (ported there from s7commplus {@code legitimation.py},
+ * {@code _session_core.py} and {@code _handshake.py}).
+ */
+public final class Legitimation {
+    private Legitimation() {}
+
+    /** The legitimation exchange a firmware expects. */
+    public enum Mode {
+        /** SHA-1(password) XOR challenge, to address 304. */
+        LEGACY,
+        /** An AES-256-CBC encrypted struct under the TLS OMS secret, to address 1846. */
+        NEW;
+
+        public String wireName() {
+            return name().toLowerCase(Locale.ROOT);
+        }
+    }
+
+    interface HeaderTest {
+        boolean accepts(int flags, int datatype);
+    }
+
+    /**
+     * Where a value starts after a return value: right there when a flags and datatype byte
+     * that {@code header} accepts are there, else after a zero marker.
+     */
+    private static void valueStart(HeaderTest header, ByteReader in) {
+        int start = in.offset();
+        if (in.remaining() < 2) {
+            return;
+        }
+        int flags = in.data()[start] & 0xff;
+        int datatype = in.data()[start + 1] & 0xff;
+        if (!header.accepts(flags, datatype) && flags == 0) {
+            in.seek(start + 1);
+        }
+    }
+
+    private static void checkReturnValue(ByteReader in, String what) throws DecodeException {
+        long returnValue = in.vlqU64();
+        if (returnValue != 0) {
+            throw new DecodeException(DecodeException.Reason.REMOTE_FAILURE,
+                    what + " failed with return value 0x" + Long.toHexString(returnValue).toUpperCase(Locale.ROOT));
+        }
+    }
+
+    /**
+     * The challenge in a GetVarSubstreamed reply: the return value, an optional zero marker, then
+     * a BLOB or a USINT array.
+     */
+    public static byte[] decodeChallenge(byte[] payload) throws DecodeException {
+        ByteReader in = new ByteReader(payload);
+        checkReturnValue(in, "GetVarSubstreamed");
+        valueStart((flags, datatype) -> datatype == 0x14 || (datatype == 0x02 && (flags & 0x10) != 0), in);
+        int flags = in.u8();
+        int datatype = in.u8();
+        if (datatype == 0x14) {
+            in.vlqU32();
+        } else if (!(datatype == 0x02 && (flags & 0x10) != 0)) {
+            throw DecodeException.invalid("unexpected challenge value flags " + flags + " type " + datatype);
+        }
+        long length = in.vlqU32();
+        return in.bytes(length);
+    }
+
+    /**
+     * The effective protection level in a GetVarSubstreamed reply: the return value, an optional
+     * zero marker, then a scalar UDInt. 0 no protection, 1 full access, 2 read access, 3 HMI
+     * access, 4 no access.
+     */
+    public static long decodeProtectionLevel(byte[] payload) throws DecodeException {
+        ByteReader in = new ByteReader(payload);
+        checkReturnValue(in, "GetVarSubstreamed for the protection level");
+        valueStart((flags, datatype) -> datatype == 0x04 && (flags & 0x10) == 0, in);
+        int flags = in.u8();
+        int datatype = in.u8();
+        if (datatype != 0x04 || (flags & 0x10) != 0) {
+            throw DecodeException.invalid("expected a scalar UDInt, got flags " + flags + " type " + datatype);
+        }
+        return in.vlqU32();
+    }
+
+    static String strictUtf8(byte[] data) {
+        try {
+            return StandardCharsets.UTF_8.newDecoder().onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT).decode(ByteBuffer.wrap(data)).toString();
+        } catch (CharacterCodingException e) {
+            return null;
+        }
+    }
+
+    /**
+     * The device string of a ServerSessionVersion, such as {@code 1;6ES7 512-1CK01-0AB0;V2.9}: the
+     * first place where element 319 is followed by a valid UTF-8 WString, or null.
+     */
+    public static String sessionVersionString(byte[] raw) {
+        for (int index = 0; index + 2 <= raw.length; index++) {
+            if ((raw[index] & 0xff) != 0x82 || (raw[index + 1] & 0xff) != 0x3f) {
+                continue;
+            }
+            try {
+                ByteReader in = new ByteReader(raw, index + 2, raw.length);
+                in.u8();
+                if (in.u8() != DataType.WSTRING) {
+                    continue;
+                }
+                long length = in.vlqU32();
+                String text = strictUtf8(in.bytes(length));
+                if (text != null) {
+                    return text;
+                }
+            } catch (DecodeException e) {
+                // not here
+            }
+        }
+        return null;
+    }
+
+    private static boolean isAsciiSpace(int c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0b || c == 0x0c || (c >= 0x1c && c <= 0x1f);
+    }
+
+    private static boolean isAsciiDigit(int c) {
+        return c >= '0' && c <= '9';
+    }
+
+    /** The series digit of the last model number in an order number, or -1. */
+    static int modelSeries(int[] field) {
+        int found = -1;
+        for (int i = 0; i < field.length; i++) {
+            if (field[i] != '1' && field[i] != '7') {
+                continue;
+            }
+            int j = i + 1;
+            while (j < field.length && isAsciiSpace(field[j])) {
+                j++;
+            }
+            if (j + 2 < field.length && isAsciiDigit(field[j]) && isAsciiDigit(field[j + 1]) && isAsciiDigit(field[j + 2])) {
+                found = field[j];
+            }
+        }
+        return found;
+    }
+
+    /** {@code major * 100 + minor} of a field that is exactly V or S, 1-2 digits, a dot and 1-4 digits; or -1. */
+    static int firmwareNumber(int[] field) {
+        if (field.length == 0 || "VvSs".indexOf(field[0]) < 0) {
+            return -1;
+        }
+        int i = 1;
+        int major = 0;
+        while (i < field.length && isAsciiDigit(field[i])) {
+            major = major * 10 + (field[i] - '0');
+            i++;
+        }
+        int majorDigits = i - 1;
+        if (i >= field.length || field[i] != '.') {
+            return -1;
+        }
+        i++;
+        int minorDigits = field.length - i;
+        int minor = 0;
+        for (; i < field.length; i++) {
+            if (!isAsciiDigit(field[i])) {
+                return -1;
+            }
+            minor = minor * 10 + (field[i] - '0');
+        }
+        if (majorDigits < 1 || majorDigits > 2 || minorDigits < 1 || minorDigits > 4) {
+            return -1;
+        }
+        return major * 100 + minor;
+    }
+
+    /** The exchange the firmware of a device string expects, or null when it does not support legitimation. */
+    public static Mode decideMode(String text) {
+        if (text == null || text.indexOf('\n') >= 0) {
+            return null;
+        }
+        String[] fields = text.split(";", -1);
+        if (fields.length < 3) {
+            return null;
+        }
+        int series = modelSeries(fields[1].codePoints().toArray());
+        int firmware = firmwareNumber(fields[fields.length - 1].codePoints().toArray());
+        if (series < 0 || firmware < 0) {
+            return null;
+        }
+        StringBuilder upper = new StringBuilder();
+        text.codePoints().forEach(c -> upper.appendCodePoint(c >= 'a' && c <= 'z' ? c - 32 : c));
+        if (series == '5') {
+            return firmware < 209 ? null : firmware < 301 ? Mode.LEGACY : Mode.NEW;
+        } else if (series == '2' && upper.indexOf("50-0XB0") >= 0) {
+            return Mode.NEW;
+        } else if (series == '2') {
+            return firmware < 403 ? null : firmware < 407 ? Mode.LEGACY : Mode.NEW;
+        } else if (series == '6') {
+            return firmware < 2109 ? null : Mode.LEGACY;
+        }
+        return null;
+    }
+}

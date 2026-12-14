@@ -11,7 +11,11 @@ public final class DecodeException extends Exception {
         /** The value has more groups than its type allows. */
         TOO_LONG,
         /** The value does not fit its type. */
-        RANGE
+        RANGE,
+        /** A field holds a value the decoder does not accept. */
+        INVALID,
+        /** The PLC answered with a failing return value. */
+        REMOTE_FAILURE
     }
 
     private final Reason reason;
@@ -19,6 +23,16 @@ public final class DecodeException extends Exception {
     public DecodeException(Reason reason) {
         super(reason.name().toLowerCase(java.util.Locale.ROOT));
         this.reason = reason;
+    }
+
+    public DecodeException(Reason reason, String message) {
+        super(message);
+        this.reason = reason;
+    }
+
+    /** An {@link Reason#INVALID} field. */
+    public static DecodeException invalid(String message) {
+        return new DecodeException(Reason.INVALID, message);
     }
 
     public Reason reason() {
