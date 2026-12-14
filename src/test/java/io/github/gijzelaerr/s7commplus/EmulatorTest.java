@@ -343,6 +343,38 @@ class EmulatorTest {
     }
 
     @Test
+    void blockPropertiesMatchPython() throws Exception {
+        try (Emulator emulator = new Emulator("--browse"); Client client = emulator.connect()) {
+            List<String> ours = new ArrayList<>();
+            for (int number : List.of(1, 6, 41)) {
+                ours.addAll(BlockPropertiesTest.lines(client.blockProperties(number)));
+                ours.add("");
+            }
+            Process process = new ProcessBuilder(System.getenv().getOrDefault("S7COMMPLUS_PYTHON", "python3"),
+                    Path.of("integration", "block_props.py").toString(), Integer.toString(emulator.port), "1", "6", "41")
+                    .redirectError(ProcessBuilder.Redirect.INHERIT).start();
+            List<String> theirs = new ArrayList<>();
+            try (BufferedReader out = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                for (String line = out.readLine(); line != null; line = out.readLine()) {
+                    theirs.add(line);
+                }
+            }
+            assertTrue(process.waitFor(60, TimeUnit.SECONDS));
+            assertEquals(0, process.exitValue(), "block_props.py failed");
+            assertEquals(theirs, ours);
+            assertTrue(ours.contains("number\t6"), ours.toString());
+
+            String name = client.listDatablocks().get(0).name();
+            assertEquals(client.blockProperties(name).number(), client.listDatablocks().get(0).number());
+            assertThrows(S7CommPlusException.class, () -> client.blockProperties("NoSuchBlock"));
+            assertThrows(S7CommPlusException.class, () -> client.blockProperties(60, "FB"));
+            assertThrows(IllegalArgumentException.class, () -> client.blockProperties(0));
+            assertThrows(IllegalArgumentException.class, () -> client.blockProperties(1, "UDT"));
+            assertThrows(S7CommPlusException.ReturnValueException.class, () -> client.blockProperties(999));
+        }
+    }
+
+    @Test
     void writeTagsRoundTrip() throws Exception {
         try (Emulator emulator = new Emulator("--browse"); Client client = emulator.connect()) {
             Tag count = client.resolveTag("DB6.count");
