@@ -28,6 +28,14 @@
       <version>5.11.4</version>
       <scope>test</scope>
     </dependency>
+    <!-- Optional: on JDKs before 25 the new password legitimation runs TLS on BouncyCastle's TLS API
+         (BcTlsLink), which only loads when bctls-jdk18on is on the class path. -->
+    <dependency>
+      <groupId>org.bouncycastle</groupId>
+      <artifactId>bctls-jdk18on</artifactId>
+      <version>1.87</version>
+      <optional>true</optional>
+    </dependency>
   </dependencies>
 
   <build>

@@ -15,7 +15,7 @@ S7-1500 --device, the client must probe the bundled S7-1500 keys, as for a CPU
 1512SP F-1 PN on FW V1.8.4, which advertises no key.
 
 usage: emulator.py [--version 1|2|3] [--max-pdu N] [--tls] [--device S]
-                   [--protection-level N] [--password P] [--username U]
+                   [--protection-level N] [--password P | --password-hex HEX] [--username U]
                    [--sessionkey FINGERPRINT]
 """
 
@@ -104,6 +104,8 @@ def main() -> None:
     parser.add_argument("--device")
     parser.add_argument("--protection-level", type=int)
     parser.add_argument("--password")
+    # UTF-8 hex, so that a non-ASCII password survives a parent process without a UTF-8 locale.
+    parser.add_argument("--password-hex")
     parser.add_argument("--username", default="")
     parser.add_argument("--sessionkey")
     parser.add_argument("--advertise", help="the fingerprint text CreateObject advertises, e.g. a bare family")
@@ -114,6 +116,8 @@ def main() -> None:
         options["device_string"] = args.device
     if args.protection_level is not None:
         options["protection_level"] = args.protection_level
+    if args.password_hex is not None:
+        args.password = bytes.fromhex(args.password_hex).decode("utf-8")
     if args.password is not None:
         options["password"] = args.password
         options["username"] = args.username

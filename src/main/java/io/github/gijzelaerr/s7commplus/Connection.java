@@ -246,7 +246,7 @@ public final class Connection implements AutoCloseable {
             reader = new FrameReader(link);
             if (options.tls != null) {
                 initSsl();
-                TlsLink tls = TlsLink.start(transport, options.tls, host, port);
+                SecureLink tls = TlsLink.start(transport, options.tls, host, port);
                 link = tls;
                 reader = new FrameReader(link);
                 tlsActive = true;
