@@ -71,6 +71,18 @@ public final class Protocol {
 
         public static final long GET_NEW_RID_ON_SERVER = 211;
         public static final long CLASS_SUBSCRIPTIONS = 255;
+        public static final long CLASS_SUBSCRIPTION = 1001;
+        public static final long SUBSCRIPTION_MISSED_SENDINGS = 1002;
+        public static final long SUBSCRIPTION_SUBSYSTEM_ERROR = 1003;
+        public static final long SUBSCRIPTION_ROUTE_MODE = 1040;
+        public static final long SUBSCRIPTION_ACTIVE = 1041;
+        public static final long SUBSCRIPTION_REFERENCE_LIST = 1048;
+        public static final long SUBSCRIPTION_CYCLE_TIME = 1049;
+        public static final long SUBSCRIPTION_DISABLED = 1051;
+        public static final long SUBSCRIPTION_COUNT = 1052;
+        public static final long SUBSCRIPTION_CREDIT_LIMIT = 1053;
+        public static final long SUBSCRIPTION_TICKS = 1054;
+        public static final long SUBSCRIPTION_FUNCTION_CLASS_ID = 1082;
         public static final long OBJECT_SERVER_SESSION_CONTAINER = 285;
         public static final long CLASS_SERVER_SESSION = 287;
         public static final long OBJECT_NULL_SERVER_SESSION = 288;

@@ -298,6 +298,51 @@ class EmulatorTest {
         }
     }
 
+    /** Subscribes to DB6.count with 3 credits (step 2), so later changes need credit frames to arrive. */
+    private static void subscriptionDeliversChanges(Client client) throws Exception {
+        long id = client.createSubscription(List.of(Subscriptions.Item.of(client.resolveTag("DB6.count"))), 50, 3, 2, 20);
+        List<Long> seen = new ArrayList<>();
+        client.addSubscriptionCallback(id, n -> seen.add(n.sequenceNumber()));
+        Subscriptions.Notification first = client.receiveSubscriptionNotification(id, 5000);
+        assertEquals(id, first.subscriptionId());
+        assertArrayEquals(new byte[] {0, 0}, first.values().get(1L));
+        for (int i = 1; i <= 8; i++) {
+            byte[] value = {0, (byte) i};
+            client.writeTag("DB6.count", value);
+            Subscriptions.Notification n = client.receiveSubscriptionNotification(id, 5000);
+            assertArrayEquals(value, n.values().get(1L), "change " + i);
+        }
+        assertEquals(9, seen.size());
+        assertEquals(0, client.subscriptionDiagnostics(id).missedSequenceUpdates());
+        client.deleteSubscription(id);
+        assertThrows(IllegalArgumentException.class, () -> client.deleteSubscription(id));
+        long again = client.subscribeTags(List.of("DB6.total"));
+        assertArrayEquals(new byte[4], client.receiveSubscriptionNotification(again, 5000).values().get(1L));
+    }
+
+    @Test
+    void subscription() throws Exception {
+        try (Emulator emulator = new Emulator("--browse"); Client client = emulator.connect()) {
+            subscriptionDeliversChanges(client);
+        }
+    }
+
+    @Test
+    void subscriptionOnSessionKeySession() throws Exception {
+        try (Emulator emulator = new Emulator("--sessionkey", "00:0448ACCBD5A0BFD2", "--browse");
+                Client client = emulator.connect()) {
+            assertTrue(client.connection().sessionKeyActive());
+            subscriptionDeliversChanges(client);
+        }
+    }
+
+    @Test
+    void subscriptionOnTls() throws Exception {
+        try (Emulator emulator = new Emulator("--version", "2", "--tls", "--browse"); Client client = emulator.connect()) {
+            subscriptionDeliversChanges(client);
+        }
+    }
+
     @Test
     void newLegitimation() throws Exception {
         Assumptions.assumeTrue(TlsLink.keyingMaterialExportSupported(), "this JDK cannot export TLS keying material");

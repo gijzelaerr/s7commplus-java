@@ -955,11 +955,32 @@ public final class Connection implements AutoCloseable {
         }
     }
 
-    /** Sends one notification credit frame (no reply is expected). */
-    public synchronized void sendWithoutReply(int function, byte[] payload) throws IOException {
+    /**
+     * Replenishes a subscription's notification credits: a SetVariable of its credit limit that
+     * the PLC does not answer (s7commplus {@code send_subscription_credit}), with flags
+     * {@code 0x74} and the write IntegrityId.
+     */
+    public synchronized void sendSubscriptionCredit(long subscriptionId, int creditLimit) throws IOException {
+        if (creditLimit < 1 || creditLimit > 255) {
+            throw new IllegalArgumentException("credit limit must be between 1 and 255");
+        }
+        if (!ready || link == null) {
+            throw new S7CommPlusException("Not connected");
+        }
+        byte[] payload = Requests.setVariablePayload(subscriptionId, Protocol.Ids.SUBSCRIPTION_CREDIT_LIMIT,
+                new ByteWriter().u8(0).u8(DataType.INT).u16(creditLimit).toByteArray());
         int seq = nextSequence();
-        byte[] header = requestHeader(function, seq, sessionId, 0x34);
-        link.send(requestFrame(ByteWriter.concat(header, payload)));
+        byte[] header = requestHeader(Protocol.Function.SET_VARIABLE, seq, sessionId, 0x74);
+        byte[] body = payload;
+        boolean integrity = usesIntegrityId();
+        if (integrity) {
+            body = ByteWriter.concat(Arrays.copyOf(payload, payload.length - 4), Vlq.encodeUInt32(integrityIdWrite),
+                    Arrays.copyOfRange(payload, payload.length - 4, payload.length));
+        }
+        link.send(requestFrame(ByteWriter.concat(header, body)));
+        if (integrity) {
+            integrityIdWrite = (integrityIdWrite + 1) & 0xffffffffL;
+        }
     }
 
     /** Ends the session with a DeleteObject and closes the connection. */
