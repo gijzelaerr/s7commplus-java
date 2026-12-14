@@ -29,6 +29,17 @@ public class Client implements AutoCloseable {
 
     private Connection connection;
     private Map<String, Tag> catalog;
+    // What the catalog was built from, for refreshCachesIfProgramChanged()
+    private List<String> blockSignature;
+    private Map<Long, byte[]> typeInfoTimes = new LinkedHashMap<>();
+    // Type-info objects whose time the PLC does not answer with a filtered EXPLORE: checked by
+    // the block list only
+    private final java.util.Set<Long> unansweredTypeInfo = new java.util.HashSet<>();
+    private volatile boolean autoRefreshTags;
+    private long lastAutoRefreshCheck;
+    private boolean autoRefreshChecked;
+    /** Least nanoseconds between two automatic program-change checks (each costs 1 + N requests). */
+    private static final long AUTO_REFRESH_MIN_INTERVAL_NANOS = 10_000_000_000L;
     private final Subscriptions.Registry subscriptions = new Subscriptions.Registry();
     private int subscriptionChangeCounter = 1;
     private long subscriptionRelationId = 0x7fffc001L;
@@ -717,7 +728,8 @@ public class Client implements AutoCloseable {
     public List<Tag> browse() throws IOException {
         return retrying(() -> {
             List<TypeInfoTree.Node> roots = new ArrayList<>();
-            for (ProgramObject block : listDatablocks()) {
+            List<ProgramObject> blocks = listDatablocks();
+            for (ProgramObject block : blocks) {
                 Long number = block.number();
                 if (number == null || number == 0 || block.rid() == 0) {
                     continue;
@@ -732,7 +744,8 @@ public class Client implements AutoCloseable {
                 roots.add(TypeInfoTree.Node.root(area.name(), area.accessRid(), area.typeInfoRid()));
             }
             byte[] reply = explore(Protocol.Ids.OBJECT_OMS_TYPE_INFO_CONTAINER, List.of());
-            TypeInfoTree.buildTree(roots, TypeInfoTree.extractTypeInfoObjects(reply));
+            List<TypeInfoTree.PObject> typeObjects = TypeInfoTree.extractTypeInfoObjects(reply);
+            TypeInfoTree.buildTree(roots, typeObjects);
             List<Tag> tags = TypeInfoTree.flatten(roots);
             Map<String, Tag> byName = new LinkedHashMap<>();
             for (Tag tag : tags) {
@@ -741,8 +754,112 @@ public class Client implements AutoCloseable {
                 }
             }
             catalog = byName;
+            blockSignature = signature(blocks);
+            Map<Long, byte[]> times = new LinkedHashMap<>();
+            java.util.Set<Long> rootRids = new java.util.HashSet<>();
+            roots.forEach(root -> rootRids.add(root.relationId));
+            for (TypeInfoTree.PObject object : typeObjects) {
+                byte[] time = object.attributes.get(VARIABLE_TYPE_STRUCT_MODIFICATION_TIME);
+                if (rootRids.contains(object.relationId) && time != null && !unansweredTypeInfo.contains(object.relationId)) {
+                    times.put(object.relationId, time);
+                }
+            }
+            typeInfoTimes = times;
             return tags;
         });
+    }
+
+    /** VARIABLE_TYPE_STRUCT_MODIFICATION_TIME: when a type-info object last changed. */
+    private static final long VARIABLE_TYPE_STRUCT_MODIFICATION_TIME = 529;
+
+    /** The identity of a data-block list, for detecting a program change. */
+    private static List<String> signature(List<ProgramObject> blocks) {
+        List<String> out = new ArrayList<>();
+        for (ProgramObject block : blocks) {
+            out.add(block.name() + "\u0000" + (block.number() == null ? 0 : block.number()) + "\u0000" + block.rid());
+        }
+        java.util.Collections.sort(out);
+        return out;
+    }
+
+    /** Browses the PLC and replaces the cached tag catalog. */
+    public List<Tag> refreshTagCatalog() throws IOException {
+        return browse();
+    }
+
+    /**
+     * Refreshes the tag catalog when the PLC program changed, and returns whether it did. Named
+     * reads and writes send symbol CRC 0, so the PLC does not check that a cached address still
+     * names the same variable. This compares the data-block list with the one the catalog was
+     * built from and, when that is unchanged, the type-info modification time of every cached
+     * data block (one small EXPLORE each); a recorded time that no longer answers counts as a
+     * change. Without a catalog it browses one. As in s7commplus, this narrows the window in
+     * which a stale address is used but does not close it (a change in a nested UDT or the PLC
+     * tag table may not show).
+     */
+    public boolean refreshCachesIfProgramChanged() throws IOException {
+        require();
+        if (!signature(listDatablocks()).equals(blockSignature)) {
+            LOG.info("The PLC data-block list changed; refreshing the tag catalog");
+            refreshTagCatalog();
+            return true;
+        }
+        for (Map.Entry<Long, byte[]> entry : new ArrayList<>(typeInfoTimes.entrySet())) {
+            long rid = entry.getKey();
+            byte[] seen = entry.getValue();
+            byte[] current = readTypeInfoTime(rid);
+            if (!java.util.Arrays.equals(current, seen)) {
+                LOG.info(String.format("Type info 0x%x changed or no longer answers; refreshing the tag catalog", rid));
+                refreshTagCatalog();
+                if (current == null && java.util.Arrays.equals(typeInfoTimes.get(rid), seen)) {
+                    // unchanged, but the PLC does not answer the filtered EXPLORE for it: check
+                    // that block by its list entry only rather than browse every time. Remembered
+                    // across refreshes, which record its time again (s7commplus forgets it there,
+                    // so with two such blocks it reports a change on every call).
+                    unansweredTypeInfo.add(rid);
+                    typeInfoTimes.remove(rid);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** One type-info object's modification time, or null when the PLC does not report it. */
+    private byte[] readTypeInfoTime(long rid) throws IOException {
+        byte[] reply = require().sendRequest(Protocol.Function.EXPLORE,
+                Requests.explorePayload(rid, List.of(VARIABLE_TYPE_STRUCT_MODIFICATION_TIME)), 5);
+        return TypeInfoTree.findObjectAttribute(reply, rid, VARIABLE_TYPE_STRUCT_MODIFICATION_TIME);
+    }
+
+    /**
+     * Whether an unknown name, or a tag that fails to read, checks (at most every 10 s) whether
+     * the program changed and, if it did, resolves and reads again once; off by default. A write
+     * to a stale address is not detected: call {@link #refreshCachesIfProgramChanged} before
+     * writing after a possible download.
+     */
+    public Client autoRefreshTags(boolean enabled) {
+        autoRefreshTags = enabled;
+        return this;
+    }
+
+    public boolean autoRefreshTags() {
+        return autoRefreshTags;
+    }
+
+    /** Runs the automatic program-change check unless one ran recently; true if it refreshed. */
+    private boolean autoRefreshCheck() throws IOException {
+        if (!autoRefreshTags) {
+            return false;
+        }
+        long now = System.nanoTime();
+        if (autoRefreshChecked && now - lastAutoRefreshCheck < AUTO_REFRESH_MIN_INTERVAL_NANOS) {
+            LOG.fine("Skipping the automatic program-change check; the last one ran recently");
+            return false;
+        }
+        autoRefreshChecked = true;
+        lastAutoRefreshCheck = now;
+        return refreshCachesIfProgramChanged();
     }
 
     /** A data block's type-info RID: its LID 1 (0 when it has no readable value). */
@@ -757,6 +874,9 @@ public class Client implements AutoCloseable {
     /** Drops the cached tag catalog, for example after a download changed the program. */
     public void invalidateTagCatalog() {
         catalog = null;
+        blockSignature = null;
+        typeInfoTimes = new LinkedHashMap<>();
+        unansweredTypeInfo.clear();
     }
 
     /** A tag by its browsed name, browsing first when there is no catalog yet. */
@@ -766,7 +886,7 @@ public class Client implements AutoCloseable {
         }
         Tag tag = catalog.get(name);
         if (tag == null) {
-            throw new S7CommPlusException("Unknown symbolic tag: " + name);
+            throw new S7CommPlusException.UnknownTagException("Unknown symbolic tag: " + name);
         }
         return tag;
     }
@@ -777,6 +897,31 @@ public class Client implements AutoCloseable {
             tags.add(resolveTag(name));
         }
         return tags;
+    }
+
+    /**
+     * Resolves names; with auto-refresh, an unknown name checks for a program change. The second
+     * entry is whether the caller may still run a check: not after one ran here, nor when
+     * resolving browsed the catalog, which is then current.
+     */
+    private Map.Entry<List<Tag>, Boolean> resolveTagsChecking(Collection<String> names) throws IOException {
+        boolean mayCheck = catalog != null && !catalog.isEmpty();
+        try {
+            return Map.entry(resolveTags(names), mayCheck);
+        } catch (S7CommPlusException.UnknownTagException e) {
+            if (!(mayCheck && autoRefreshCheck())) {
+                throw e;
+            }
+        }
+        return Map.entry(resolveTags(names), false);
+    }
+
+    private List<byte[]> readResolved(List<Tag> tags) throws IOException {
+        List<SymbolicItem> items = new ArrayList<>();
+        for (Tag tag : tags) {
+            items.add(new SymbolicItem(tag.accessArea(), tag.lids(), 0));
+        }
+        return readSymbolicMulti(items);
     }
 
     /** Reads one tag by name: its raw big-endian bytes. */
@@ -796,11 +941,15 @@ public class Client implements AutoCloseable {
      */
     public List<byte[]> readTags(List<String> names) throws IOException {
         return retrying(() -> {
-            List<SymbolicItem> items = new ArrayList<>();
-            for (Tag tag : resolveTags(names)) {
-                items.add(new SymbolicItem(tag.accessArea(), tag.lids(), 0));
+            if (names.isEmpty()) {
+                return new ArrayList<byte[]>();
             }
-            return readSymbolicMulti(items);
+            Map.Entry<List<Tag>, Boolean> resolved = resolveTagsChecking(names);
+            List<byte[]> values = readResolved(resolved.getKey());
+            if (resolved.getValue() && values.contains(null) && autoRefreshCheck()) {
+                values = readResolved(resolveTags(names));
+            }
+            return values;
         });
     }
 
@@ -826,7 +975,7 @@ public class Client implements AutoCloseable {
      */
     public Map<String, Long> writeTags(Map<String, byte[]> values) throws IOException {
         List<String> names = new ArrayList<>(values.keySet());
-        List<Tag> tags = resolveTags(names);
+        List<Tag> tags = resolveTagsChecking(names).getKey();
         List<SymbolicWrite> writes = new ArrayList<>();
         List<String> unsupported = new ArrayList<>();
         for (int i = 0; i < tags.size(); i++) {

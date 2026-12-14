@@ -46,6 +46,15 @@ public class S7CommPlusException extends IOException {
         }
     }
 
+    /** A tag name the browsed catalog does not have. */
+    public static class UnknownTagException extends S7CommPlusException {
+        private static final long serialVersionUID = 1L;
+
+        public UnknownTagException(String message) {
+            super(message);
+        }
+    }
+
     /** The reply did not arrive in time; the session is closed. */
     public static class TimeoutException extends S7CommPlusException {
         private static final long serialVersionUID = 1L;

@@ -1,7 +1,7 @@
 """Run the Python s7commplus emulator for the Java integration tests.
 
 Prints the port on the first line and the PEM certificate path (or "-") on the
-second, then serves until stdin closes. DB1 holds the bytes 0..15, DB7 four zero
+second, then serves until stdin closes; see command() for what it reads there. DB1 holds the bytes 0..15, DB7 four zero
 bytes, DB3 256 bytes counting up modulo 256.
 
 With --sessionkey FINGERPRINT the emulator runs a V1 SessionKey session with
@@ -201,9 +201,22 @@ def main() -> None:
         print(server.port, flush=True)
         print(cert_path, flush=True)
         try:
-            sys.stdin.read()
+            for line in sys.stdin:
+                command(server, line.split())
         finally:
             server.stop()
+
+
+def command(server: S7CommPlusServer, words: list[str]) -> None:
+    """Change the program while serving, as a download would; answers "ok" on stdout.
+
+    "add-db N SIZE" registers a raw data block.
+    """
+    if words[:1] == ["add-db"]:
+        server.register_raw_db(int(words[1]), bytearray(int(words[2])))
+    elif words:
+        raise SystemExit(f"unknown command {words!r}")
+    print("ok", flush=True)
 
 
 if __name__ == "__main__":
