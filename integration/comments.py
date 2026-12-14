@@ -15,6 +15,8 @@ QUERIES = ["DB1.level", "DB1.limits[1]", "DB1.motor.speed", "DB3.speed", "IArea.
 
 
 def main() -> None:
+    # the comments are not all ASCII; Windows would print them in its ANSI code page
+    sys.stdout.reconfigure(encoding="utf-8")  # type: ignore[union-attr]
     client = Client()
     client.connect("127.0.0.1", port=int(sys.argv[1]))
     try:
