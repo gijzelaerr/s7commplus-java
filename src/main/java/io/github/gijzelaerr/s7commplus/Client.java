@@ -722,6 +722,108 @@ public class Client implements AutoCloseable {
         return Alarms.parseExplore(reply, languageIds);
     }
 
+    /** "RUN", "STOP" or "UNKNOWN", from an EXPLORE of theCPUexecUnit. */
+    public String getCpuState() throws IOException {
+        Connection c = require();
+        byte[] reply = c.sendRequest(Protocol.Function.EXPLORE,
+                Requests.explorePayload(Protocol.Ids.NATIVE_THE_CPU_EXEC_UNIT_RID, List.of()), 5);
+        Replies.checkReturnValue(reply, "CPU state read");
+        return PlcInfo.parseCpuState(reply);
+    }
+
+    /** An operating-state request as sent and answered, without judging the answer. */
+    public record OperatingStateChange(int state, byte[] request, byte[] response, long returnValue) {}
+
+    /**
+     * Sends an operating-state request ({@link PlcInfo#STOP}, {@link PlcInfo#RUN}, ...) and returns
+     * the raw exchange; it does not raise on a refusal. Only STOP and RUN are confirmed on real
+     * CPUs (s7commplus issue #8). This stops or starts the PLC program.
+     */
+    public OperatingStateChange requestOperatingState(int state) throws IOException {
+        Connection c = require();
+        byte[] payload = PlcInfo.operatingStatePayload(state);
+        byte[] reply = c.sendRequest(Protocol.Function.SET_VARIABLE, payload, 4);
+        long returnValue;
+        try {
+            returnValue = Vlq.decodeUInt64(reply, 0).value();
+        } catch (DecodeException e) {
+            throw new S7CommPlusException("Malformed operating-state reply", e);
+        }
+        return new OperatingStateChange(state, payload, reply, returnValue);
+    }
+
+    /**
+     * Changes the operating state to {@link PlcInfo#STOP} or {@link PlcInfo#RUN} and waits up to
+     * {@code timeoutMillis} (none when negative) until the CPU reports it. A PLC that reports
+     * "UNKNOWN" before the request is not waited for. This stops or starts the PLC program: use
+     * it only where that is safe.
+     *
+     * @throws UnsupportedOperationException for RESET_RETENTIVE and RUN_REDUNDANT, which no PLC
+     *     has confirmed; nothing is sent
+     */
+    public void setPlcOperatingState(int state, long timeoutMillis) throws IOException {
+        String target;
+        if (state == PlcInfo.STOP) {
+            target = "STOP";
+        } else if (state == PlcInfo.RUN) {
+            target = "RUN";
+        } else if (state == PlcInfo.RESET_RETENTIVE || state == PlcInfo.RUN_REDUNDANT) {
+            throw new UnsupportedOperationException("Operating state " + state + " has not been validated on a PLC; only STOP and RUN are");
+        } else {
+            throw new IllegalArgumentException("Not an operating-state request: " + state);
+        }
+        boolean wait = timeoutMillis >= 0;
+        boolean reportsState = wait && !getCpuState().equals("UNKNOWN");
+        OperatingStateChange change = requestOperatingState(state);
+        Replies.checkReturnValue(change.response(), "operating-state request " + target);
+        if (!wait) {
+            return;
+        }
+        long deadline = System.nanoTime() + timeoutMillis * 1_000_000L;
+        while (true) {
+            String reached = getCpuState();
+            if (reached.equals(target) || (reached.equals("UNKNOWN") && !reportsState)) {
+                return;
+            }
+            if (System.nanoTime() >= deadline) {
+                throw new java.net.SocketTimeoutException("The CPU reports " + reached + ", not " + target + ", " + timeoutMillis
+                        + " ms after the request was accepted");
+            }
+            try {
+                Thread.sleep(200);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new java.io.InterruptedIOException("Interrupted while waiting for the operating state");
+            }
+        }
+    }
+
+    /**
+     * What the CPU reports about itself: its four PROFINET I&amp;M records and module name, one read
+     * each, as TIA Portal's "Online &amp; diagnostics" does. A refused read leaves its fields null.
+     */
+    public PlcInfo.Identification readIdentification() throws IOException {
+        Connection c = require();
+        Map<Long, byte[]> replies = new LinkedHashMap<>();
+        for (Map.Entry<Long, byte[]> read : PlcInfo.identificationReads().entrySet()) {
+            replies.put(read.getKey(), c.sendRequest(Protocol.Function.GET_VAR_SUBSTREAMED, read.getValue(), 4));
+        }
+        return PlcInfo.identification(replies);
+    }
+
+    /** The PLC clock (UTC). */
+    public java.time.Instant getPlcTime() throws IOException {
+        Connection c = require();
+        return PlcInfo.clockFromReply(c.sendRequest(Protocol.Function.GET_VAR_SUBSTREAMED, PlcInfo.clockReadPayload(), 4));
+    }
+
+    /** Sets the PLC clock, as TIA Portal's "Set time" does. */
+    public void setPlcTime(java.time.Instant value) throws IOException {
+        byte[] payload = PlcInfo.clockWritePayload(value);
+        Connection c = require();
+        Replies.checkReturnValue(c.sendRequest(Protocol.Function.SET_VARIABLE, payload, 4), "Write of the PLC time");
+    }
+
     /** Ends the session. */
     @Override
     public void close() {

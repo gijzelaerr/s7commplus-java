@@ -19,7 +19,10 @@ on Java 17 to 24). It browses the tags of data blocks and the native areas
 It creates data change subscriptions (`createSubscription`, `subscribeTags`) and
 receives their notifications, replenishing credits, and reads the current alarms
 (`readAlarms`) or subscribes to alarm events (`createAlarmSubscription`,
-`receiveAlarmNotification`), with texts and associated values. It has been tested against the Python
+`receiveAlarmNotification`), with texts and associated values. It reads the CPU state,
+identification (I&M records, module name) and clock, sets the clock, and switches the
+CPU between STOP and RUN. Block upload and download are not implemented, as in
+s7commplus. It has been tested against the Python
 s7commplus emulator only, never a real PLC. Do not connect this to production equipment:
 test only against an isolated, non-safety-critical controller.
 
