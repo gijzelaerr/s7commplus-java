@@ -3,6 +3,7 @@ package io.github.gijzelaerr.s7commplus;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
@@ -459,6 +460,63 @@ class EmulatorTest {
     void subscription() throws Exception {
         try (Emulator emulator = new Emulator("--browse"); Client client = emulator.connect()) {
             subscriptionDeliversChanges(client);
+        }
+    }
+
+    /** The lines integration/session_info.py prints for the Java client's session. */
+    private static List<String> sessionInfo(Client client) {
+        long[] oms = client.sessionOmsVersion();
+        DeviceInfo info = client.deviceInfo();
+        return List.of("protocol_version\t" + client.protocolVersion(), "tls_active\t" + client.tlsActive(),
+                "secured_session\t" + client.securedSession(),
+                "server_session_roles\t" + Objects.toString(client.serverSessionRoles(), "-"),
+                "session_oms_version\t" + (oms == null ? "-"
+                        : String.join(",", java.util.Arrays.stream(oms).mapToObj(Long::toString).toList())),
+                "device_info\t" + (info == null ? "-" : String.join(",", info.deviceString(), info.orderNumber(),
+                        info.firmware(), Objects.toString(info.name(), "-"), Objects.toString(info.family(), "-"))),
+                "session_key_fingerprint\t" + Objects.toString(client.sessionKeyFingerprint(), "-"));
+    }
+
+    @Test
+    void sessionInfoMatchesPython() throws Exception {
+        for (String[] arguments : List.of(new String[] {}, new String[] {"--device", "1;6ES7 512-1SK01-0AB0;V1.8"},
+                new String[] {"--version", "2", "--tls"})) {
+            try (Emulator emulator = new Emulator(arguments); Client client = emulator.connect()) {
+                List<String> command = new ArrayList<>(List.of(System.getenv().getOrDefault("S7COMMPLUS_PYTHON", "python3"),
+                        Path.of("integration", "session_info.py").toString(), Integer.toString(emulator.port)));
+                if (emulator.certificate != null) {
+                    command.add(emulator.certificate.toString());
+                }
+                Process process = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+                List<String> theirs = new ArrayList<>();
+                try (BufferedReader out = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+                    for (String line = out.readLine(); line != null; line = out.readLine()) {
+                        theirs.add(line);
+                    }
+                }
+                assertTrue(process.waitFor(60, TimeUnit.SECONDS));
+                assertEquals(0, process.exitValue(), "session_info.py failed");
+                // s7commplus keeps ServerSession.Roles only when Role (299) came too, which the emulator
+                // does not send; Java reports the Roles (305) the emulator does send, as documented
+                List<String> ours = new ArrayList<>(sessionInfo(client));
+                assertTrue(ours.remove("server_session_roles\t1"), ours.toString());
+                assertTrue(theirs.remove("server_session_roles\t-"), theirs.toString());
+                assertEquals(theirs, ours, String.join(" ", arguments));
+            }
+        }
+        try (Client unconnected = new Client()) {
+            assertEquals(0, unconnected.sessionId());
+            assertEquals(0, unconnected.protocolVersion());
+            assertNull(unconnected.deviceInfo());
+            assertNull(unconnected.sessionOmsVersion());
+        }
+    }
+
+    @Test
+    void sessionKeySessionReportsItsFingerprint() throws Exception {
+        try (Emulator emulator = new Emulator("--sessionkey", "00:0448ACCBD5A0BFD2"); Client client = emulator.connect()) {
+            assertEquals("00:0448ACCBD5A0BFD2", client.sessionKeyFingerprint());
+            assertTrue(client.sessionId() != 0);
         }
     }
 

@@ -152,6 +152,66 @@ public class Client implements AutoCloseable {
         return require();
     }
 
+    /** The ServerSession.Role bit that marks a secured session (TIA Portal captures; unverified on a live PLC). */
+    public static final long SERVER_SESSION_ROLE_SECURED_BIT = 0x20000000L;
+
+    /** The session id the PLC assigned, or 0 when not connected. */
+    public long sessionId() {
+        return connection == null ? 0 : connection.sessionId();
+    }
+
+    /** The negotiated protocol version (1, 2 or 3), or 0 when not connected. */
+    public int protocolVersion() {
+        return connection == null ? 0 : connection.protocolVersion();
+    }
+
+    /** Whether TLS is active on the connection. */
+    public boolean tlsActive() {
+        return connection != null && connection.tlsActive();
+    }
+
+    /**
+     * Whether the PLC advertised a secured session: bit 0x20000000 of the ServerSession.Role in
+     * its CreateObject reply (seen on secured PLCs in TIA Portal captures, not verified against a
+     * live PLC). False when the PLC sent no role.
+     */
+    public boolean securedSession() {
+        Long role = connection == null || connection.createObjectReply() == null ? null
+                : connection.createObjectReply().serverSessionRole();
+        return role != null && (role & SERVER_SESSION_ROLE_SECURED_BIT) != 0;
+    }
+
+    /** The ServerSession.Roles mask (attribute 305), not decoded, or null when the PLC sent none. */
+    public Long serverSessionRoles() {
+        return connection == null || connection.createObjectReply() == null ? null
+                : connection.createObjectReply().serverSessionRoles();
+    }
+
+    /**
+     * (SystemOMS, ProjectOMS) negotiated for the session: SystemOMS is the OMS session version
+     * (64 to 448 for V1 to V7); ProjectOMS, the second entry, is the loaded project's version, 0
+     * when no project is loaded, and missing when the PLC did not send it. Null before connect or
+     * when the ServerSessionVersion carries no SystemOMS.
+     */
+    public long[] sessionOmsVersion() {
+        return connection == null ? null : Legitimation.sessionOmsVersion(connection.serverSessionVersion());
+    }
+
+    /**
+     * Order number, firmware and module name from the device string the PLC sent at connect
+     * (e.g. {@code 1;6ES7 512-1SK01-0AB0;V1.8}), or null; no request is made.
+     */
+    public DeviceInfo deviceInfo() {
+        byte[] version = connection == null ? null : connection.serverSessionVersion();
+        String device = version == null ? null : Legitimation.sessionVersionString(version);
+        return device == null ? null : DeviceInfo.parse(device);
+    }
+
+    /** The public key of the V1 SessionKey in use ({@code FF:HHHHHHHHHHHHHHHH}), or null on TLS or without one. */
+    public String sessionKeyFingerprint() {
+        return connection == null ? null : connection.sessionKeyFingerprint();
+    }
+
     /** The effective protection level: 0 none, 1 full access, 2 read, 3 HMI, 4 no access. */
     public Long protectionLevel() throws S7CommPlusException {
         return require().protectionLevel();

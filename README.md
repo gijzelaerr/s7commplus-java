@@ -32,7 +32,9 @@ identification (I&M records, module name) and clock, sets the clock, and switche
 CPU between STOP and RUN. `reconnect()` rebuilds the session with the parameters and password
 of the last connect and `resubscribe()` recreates the data subscriptions lost with it; with
 `autoReconnect(true)` a read (never a write) that finds the connection lost reconnects and runs
-once more, as in s7commplus. Block upload and download are not implemented, as in
+once more, as in s7commplus. It reports what the PLC sent at connect: `deviceInfo()` (order
+number, firmware, module name and family), `sessionOmsVersion()`, `securedSession()`,
+`serverSessionRoles()`, `sessionKeyFingerprint()`. Block upload and download are not implemented, as in
 s7commplus. It has been tested against the Python
 s7commplus emulator only, never a real PLC. Do not connect this to production equipment:
 test only against an isolated, non-safety-critical controller.
