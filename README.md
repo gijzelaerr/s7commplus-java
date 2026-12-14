@@ -17,7 +17,9 @@ on Java 17 to 24). It browses the tags of data blocks and the native areas
 (`browse()`, from the type-info container), and reads and writes them by name
 (`readTags`, `writeTags`) or by LID path (`readSymbolicMulti`, `writeSymbolicMulti`).
 It creates data change subscriptions (`createSubscription`, `subscribeTags`) and
-receives their notifications, replenishing credits. Not yet: alarms. It has been tested against the Python
+receives their notifications, replenishing credits, and reads the current alarms
+(`readAlarms`) or subscribes to alarm events (`createAlarmSubscription`,
+`receiveAlarmNotification`), with texts and associated values. It has been tested against the Python
 s7commplus emulator only, never a real PLC. Do not connect this to production equipment:
 test only against an isolated, non-safety-critical controller.
 
