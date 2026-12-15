@@ -32,6 +32,10 @@ public class Client implements AutoCloseable {
     private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(Client.class.getName());
 
     private Connection connection;
+
+    /** Creates a client; {@link #connect(String, int)} opens the session. */
+    public Client() {
+    }
     private Map<String, Tag> catalog;
     // What the catalog was built from, for refreshCachesIfProgramChanged()
     private List<String> blockSignature;
@@ -158,6 +162,7 @@ public class Client implements AutoCloseable {
         require().authenticate(password, username);
     }
 
+    /** Whether a session is open and its connection is up. */
     public boolean connected() {
         return connection != null && connection.connected();
     }
@@ -173,6 +178,7 @@ public class Client implements AutoCloseable {
         return this;
     }
 
+    /** The most items one multi-item request carries. */
     public int maxItemsPerRequest() {
         return maxItemsPerRequest;
     }
@@ -188,6 +194,7 @@ public class Client implements AutoCloseable {
         return this;
     }
 
+    /** The largest request frame a batch is split to fit. */
     public int maxRequestBytes() {
         return maxRequestBytes;
     }
@@ -292,6 +299,7 @@ public class Client implements AutoCloseable {
         return this;
     }
 
+    /** Whether reads reconnect once and run again when the connection was lost. */
     public boolean autoReconnect() {
         return autoReconnect;
     }
@@ -923,6 +931,7 @@ public class Client implements AutoCloseable {
         return this;
     }
 
+    /** Whether an unknown tag name or a failed read rebrowses the tags once. */
     public boolean autoRefreshTags() {
         return autoRefreshTags;
     }
@@ -1378,6 +1387,7 @@ public class Client implements AutoCloseable {
         subscriptions.addCallback(subscriptionId, callback);
     }
 
+    /** Stops calling {@code callback} for the notifications of a subscription. */
     public void removeSubscriptionCallback(long subscriptionId, java.util.function.Consumer<Subscriptions.Notification> callback) {
         subscriptions.removeCallback(subscriptionId, callback);
     }

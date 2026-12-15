@@ -6,17 +6,24 @@ import java.io.ByteArrayOutputStream;
 public final class ByteWriter {
     private final ByteArrayOutputStream out = new ByteArrayOutputStream();
 
+    /** An empty writer. */
+    public ByteWriter() {
+    }
+
+    /** Writes a byte. */
     public ByteWriter u8(int value) {
         out.write(value & 0xff);
         return this;
     }
 
+    /** Writes a big-endian 16-bit integer. */
     public ByteWriter u16(int value) {
         out.write((value >>> 8) & 0xff);
         out.write(value & 0xff);
         return this;
     }
 
+    /** Writes a big-endian 32-bit integer. */
     public ByteWriter u32(long value) {
         for (int shift = 24; shift >= 0; shift -= 8) {
             out.write((int) (value >>> shift) & 0xff);
@@ -24,6 +31,7 @@ public final class ByteWriter {
         return this;
     }
 
+    /** Writes a big-endian 64-bit integer. */
     public ByteWriter u64(long value) {
         for (int shift = 56; shift >= 0; shift -= 8) {
             out.write((int) (value >>> shift) & 0xff);
@@ -31,11 +39,13 @@ public final class ByteWriter {
         return this;
     }
 
+    /** Writes bytes. */
     public ByteWriter bytes(byte[] data) {
         out.write(data, 0, data.length);
         return this;
     }
 
+    /** Writes the low byte of each value. */
     public ByteWriter bytes(int... values) {
         for (int value : values) {
             out.write(value & 0xff);
@@ -43,26 +53,32 @@ public final class ByteWriter {
         return this;
     }
 
+    /** Writes an unsigned 32-bit VLQ. */
     public ByteWriter vlqU32(long value) {
         return bytes(Vlq.encodeUInt32(value));
     }
 
+    /** Writes an unsigned 64-bit VLQ. */
     public ByteWriter vlqU64(long value) {
         return bytes(Vlq.encodeUInt64(value));
     }
 
+    /** Writes a signed 32-bit VLQ. */
     public ByteWriter vlqI32(int value) {
         return bytes(Vlq.encodeInt32(value));
     }
 
+    /** Writes a signed 64-bit VLQ. */
     public ByteWriter vlqI64(long value) {
         return bytes(Vlq.encodeInt64(value));
     }
 
+    /** The number of bytes written. */
     public int size() {
         return out.size();
     }
 
+    /** The bytes written. */
     public byte[] toByteArray() {
         return out.toByteArray();
     }
