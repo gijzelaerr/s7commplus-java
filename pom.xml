@@ -179,7 +179,32 @@
               <Automatic-Module-Name>io.github.gijzelaerr.s7commplus</Automatic-Module-Name>
             </manifestEntries>
           </archive>
+          <!-- The preset dictionaries are LGPL-3.0: the MIT main jar leaves them out and the
+               zlib-dicts classifier jar below carries them. -->
+          <excludes>
+            <exclude>io/github/gijzelaerr/s7commplus/zlib_dicts/**</exclude>
+          </excludes>
         </configuration>
+        <executions>
+          <execution>
+            <id>zlib-dicts</id>
+            <goals>
+              <goal>jar</goal>
+            </goals>
+            <configuration>
+              <classifier>zlib-dicts</classifier>
+              <archive>
+                <manifestEntries>
+                  <Automatic-Module-Name>io.github.gijzelaerr.s7commplus.zlibdicts</Automatic-Module-Name>
+                </manifestEntries>
+              </archive>
+              <excludes combine.self="override"/>
+              <includes>
+                <include>io/github/gijzelaerr/s7commplus/zlib_dicts/**</include>
+              </includes>
+            </configuration>
+          </execution>
+        </executions>
       </plugin>
       <plugin>
         <groupId>org.apache.maven.plugins</groupId>
@@ -191,6 +216,11 @@
             <goals>
               <goal>jar-no-fork</goal>
             </goals>
+            <configuration>
+              <excludes>
+                <exclude>io/github/gijzelaerr/s7commplus/zlib_dicts/**</exclude>
+              </excludes>
+            </configuration>
           </execution>
         </executions>
       </plugin>

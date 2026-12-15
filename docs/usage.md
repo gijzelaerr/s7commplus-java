@@ -127,6 +127,22 @@ Comments comments = client.getComments();
 String text = comments.find("Motor.Speed", "en-US");       // TIA Portal comments, per language
 ```
 
+Comments and block interface descriptions arrive zlib-compressed against Siemens preset
+dictionaries. Those dictionaries come from thomas-v2/S7CommPlusDriver under the LGPL-3.0, so they
+are not in the main jar. Add them as a second dependency:
+
+```xml
+<dependency>
+  <groupId>io.github.gijzelaerr</groupId>
+  <artifactId>s7commplus</artifactId>
+  <version>0.1.0</version>
+  <classifier>zlib-dicts</classifier>
+</dependency>
+```
+
+or load them from a folder with `Blobs.loadDictionaries(Path.of("zlib_dicts"))`. Without them,
+`getComments()` returns no comments and logs a warning once.
+
 ## Subscriptions
 
 ```java
