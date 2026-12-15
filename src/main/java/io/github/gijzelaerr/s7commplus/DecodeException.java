@@ -20,11 +20,13 @@ public final class DecodeException extends Exception {
 
     private final Reason reason;
 
+    /** A refusal whose message is the reason's name. */
     public DecodeException(Reason reason) {
         super(reason.name().toLowerCase(java.util.Locale.ROOT));
         this.reason = reason;
     }
 
+    /** A refusal with a message. */
     public DecodeException(Reason reason, String message) {
         super(message);
         this.reason = reason;
@@ -35,6 +37,7 @@ public final class DecodeException extends Exception {
         return new DecodeException(Reason.INVALID, message);
     }
 
+    /** Why the input was refused. */
     public Reason reason() {
         return reason;
     }

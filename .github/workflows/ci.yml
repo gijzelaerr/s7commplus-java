@@ -30,17 +30,17 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-java@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: ${{ matrix.java }}
           cache: maven
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.13"
       - name: Install the Python s7commplus emulator at EMULATOR_PIN
-        run: python -m pip install "s7commplus @ git+https://github.com/gijzelaerr/s7commplus@$(cat EMULATOR_PIN)"
+        run: python -m pip install "s7commplus @ git+https://github.com/gijzelaerr/s7commplus-python@$(cat EMULATOR_PIN)"
       # Maven Central answers bursts of downloads with 429 Too Many Requests: fetch the
       # plugins and dependencies first, retrying after a pause.
       - name: Download Maven plugins and dependencies

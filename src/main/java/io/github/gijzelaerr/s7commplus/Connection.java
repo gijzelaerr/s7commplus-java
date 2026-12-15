@@ -70,6 +70,7 @@ public final class Connection implements AutoCloseable {
     /** An S7-1500 order number in the device string (s7commplus {@code _S7_1500_ORDER_NUMBER}). */
     private static final Pattern S7_1500_ORDER_NUMBER = Pattern.compile("(?:^|;)\\s*(?:6ES7|6AG1) 51\\d-");
 
+    /** A connection to {@code host:port} that {@link #connect} opens; nothing is sent yet. */
     public Connection(String host, int port, IsoTcpTransport.ConnectionType connectionType) {
         this.host = host;
         this.port = port;
@@ -87,16 +88,23 @@ public final class Connection implements AutoCloseable {
         byte[] sessionKeyKey2;
         Long renewalIntervalMillis = 25L * 60 * 1000;
 
+        /** Options with the defaults. */
+        public Options() {
+        }
+
+        /** The timeout of the TCP connect and the session setup, in milliseconds (default 5000). */
         public Options timeout(int millis) {
             timeoutMillis = millis;
             return this;
         }
 
+        /** The timeout of each request after the setup, in milliseconds (default: the connect timeout). */
         public Options requestTimeout(int millis) {
             requestTimeoutMillis = millis;
             return this;
         }
 
+        /** The timeout of EXPLORE requests, which large programs answer slowly, in milliseconds (default 30000). */
         public Options exploreTimeout(int millis) {
             exploreTimeoutMillis = millis;
             return this;
@@ -152,6 +160,7 @@ public final class Connection implements AutoCloseable {
             this.family = family;
         }
 
+        /** The public-key family the PLC advertised. */
         public KeyFamily family() {
             return family;
         }
@@ -166,22 +175,27 @@ public final class Connection implements AutoCloseable {
         }
     }
 
+    /** Whether the session is set up and its link is up. */
     public boolean connected() {
         return ready && link != null && link.connected();
     }
 
+    /** The session id the PLC assigned in its CreateObject reply. */
     public long sessionId() {
         return sessionId;
     }
 
+    /** The object id under which this session creates subscriptions. */
     public long subscriptionContainerId() {
         return subscriptionContainerId;
     }
 
+    /** The negotiated S7CommPlus protocol version: 1, 2 or 3. */
     public int protocolVersion() {
         return protocolVersion;
     }
 
+    /** Whether the session runs over TLS. */
     public boolean tlsActive() {
         return tlsActive;
     }

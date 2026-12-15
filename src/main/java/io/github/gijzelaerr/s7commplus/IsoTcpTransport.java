@@ -32,8 +32,11 @@ public final class IsoTcpTransport implements AutoCloseable {
 
     /** The COTP called-TSAP identities of an S7CommPlus client. */
     public enum ConnectionType {
+        /** An HMI connection, the default. */
         HMI("SIMATIC-ROOT-HMI"),
+        /** An engineering station connection. */
         ES("SIMATIC-ROOT-ES"),
+        /** A programming device connection. */
         PG("SIMATIC-ROOT-PG");
 
         final byte[] tsap;
@@ -43,12 +46,14 @@ public final class IsoTcpTransport implements AutoCloseable {
         }
     }
 
+    /** A transport to {@code host:port}; nothing is sent until it connects. */
     public IsoTcpTransport(String host, int port, ConnectionType type) {
         this.host = host;
         this.port = port;
         this.remoteTsap = type.tsap;
     }
 
+    /** Whether the socket is open. */
     public boolean connected() {
         return socket != null && !socket.isClosed();
     }

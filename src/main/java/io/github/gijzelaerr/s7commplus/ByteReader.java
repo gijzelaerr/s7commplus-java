@@ -11,10 +11,12 @@ public final class ByteReader {
     private final int end;
     private int offset;
 
+    /** A cursor over all of {@code data}. */
     public ByteReader(byte[] data) {
         this(data, 0, data.length);
     }
 
+    /** A cursor over {@code data[offset, end)}, starting at {@code offset}. */
     public ByteReader(byte[] data, int offset, int end) {
         if (offset < 0 || end > data.length || offset > end) {
             throw new IllegalArgumentException("bad range");
@@ -24,10 +26,12 @@ public final class ByteReader {
         this.end = end;
     }
 
+    /** The position of the next read. */
     public int offset() {
         return offset;
     }
 
+    /** Moves the position. */
     public void seek(int newOffset) {
         if (newOffset < 0 || newOffset > end) {
             throw new IllegalArgumentException("bad offset");
@@ -35,10 +39,12 @@ public final class ByteReader {
         offset = newOffset;
     }
 
+    /** The bytes left before the end. */
     public int remaining() {
         return end - offset;
     }
 
+    /** Whether no bytes are left. */
     public boolean atEnd() {
         return offset >= end;
     }
@@ -59,11 +65,13 @@ public final class ByteReader {
         return offset < end ? data[offset] & 0xff : -1;
     }
 
+    /** Reads an unsigned byte. */
     public int u8() throws DecodeException {
         need(1);
         return data[offset++] & 0xff;
     }
 
+    /** Reads a big-endian unsigned 16-bit integer. */
     public int u16() throws DecodeException {
         need(2);
         int value = ((data[offset] & 0xff) << 8) | (data[offset + 1] & 0xff);
@@ -71,6 +79,7 @@ public final class ByteReader {
         return value;
     }
 
+    /** Reads a big-endian unsigned 32-bit integer. */
     public long u32() throws DecodeException {
         need(4);
         long value = 0;
@@ -81,6 +90,7 @@ public final class ByteReader {
         return value;
     }
 
+    /** Reads a big-endian 64-bit integer. */
     public long u64() throws DecodeException {
         need(8);
         long value = 0;
@@ -91,6 +101,7 @@ public final class ByteReader {
         return value;
     }
 
+    /** Reads {@code count} bytes. */
     public byte[] bytes(long count) throws DecodeException {
         if (count > Integer.MAX_VALUE) {
             throw new DecodeException(DecodeException.Reason.TRUNCATED);
@@ -101,28 +112,33 @@ public final class ByteReader {
         return result;
     }
 
+    /** Skips {@code count} bytes. */
     public void skip(long count) throws DecodeException {
         bytes(count);
     }
 
+    /** Reads an unsigned 32-bit VLQ. */
     public long vlqU32() throws DecodeException {
         Vlq.Decoded d = Vlq.decodeUInt32(data, offset, end);
         offset += d.consumed();
         return d.value();
     }
 
+    /** Reads an unsigned 64-bit VLQ. */
     public long vlqU64() throws DecodeException {
         Vlq.Decoded d = Vlq.decodeUInt64(data, offset, end);
         offset += d.consumed();
         return d.value();
     }
 
+    /** Reads a signed 32-bit VLQ. */
     public int vlqI32() throws DecodeException {
         Vlq.Decoded d = Vlq.decodeInt32(data, offset, end);
         offset += d.consumed();
         return (int) d.value();
     }
 
+    /** Reads a signed 64-bit VLQ. */
     public long vlqI64() throws DecodeException {
         Vlq.Decoded d = Vlq.decodeInt64(data, offset, end);
         offset += d.consumed();
