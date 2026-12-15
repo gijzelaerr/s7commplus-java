@@ -19,7 +19,7 @@ Releases go to Maven Central as `io.github.gijzelaerr:s7commplus`, published by
    | `MAVEN_CENTRAL_USERNAME` | the token's user name |
    | `MAVEN_CENTRAL_PASSWORD` | the token's password |
    | `GPG_PRIVATE_KEY` | the armored private key |
-   | `GPG_PASSPHRASE` | its passphrase |
+   | `GPG_PASSPHRASE` | its passphrase (leave it out for a key without one) |
 
 ## Each release
 
