@@ -6,7 +6,7 @@ import java.util.List;
 
 /**
  * An attribute or member value: a scalar PValue, a fixed-size array, an array of BLOBs or a
- * sparse array of BLOBs or WSTRINGs (lean-s7commplus {@code Tree.lean}).
+ * sparse array of BLOBs or WSTRINGs (s7commplus-lean {@code Tree.lean}).
  */
 public interface Value {
     /** The value's datatype byte. */

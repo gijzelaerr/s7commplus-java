@@ -4,7 +4,7 @@ import java.util.Arrays;
 import java.util.Objects;
 
 /**
- * A scalar typed value: the datatype and its value, as lean-s7commplus {@code PValue.lean}
+ * A scalar typed value: the datatype and its value, as s7commplus-lean {@code PValue.lean}
  * models it. Fixed-width and VLQ integers are kept as their bit pattern in {@link #bits()};
  * BLOB and WSTRING keep their bytes in {@link #data()} (WSTRING as UTF-8, unchecked). A BLOB
  * with root id 2 or more is type-safe and carries an eight-byte header and flags.

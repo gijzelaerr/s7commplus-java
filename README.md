@@ -10,7 +10,7 @@ It is a port of the Python [s7commplus](https://github.com/gijzelaerr/s7commplus
 with the same features: plain, SessionKey and TLS sessions, password legitimation, data block and
 tag access, browsing, typed values, subscriptions, alarms, and CPU state, identification and
 clock. Its decoders are checked against the
-[lean-s7commplus](https://github.com/gijzelaerr/lean-s7commplus) conformance corpus.
+[s7commplus-lean](https://github.com/gijzelaerr/s7commplus-lean) conformance corpus.
 
 > **Unofficial and untested on real hardware.** This library has only been tested against the
 > s7commplus emulator. Use it only with an isolated, non-safety-critical controller.

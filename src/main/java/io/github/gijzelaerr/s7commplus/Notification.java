@@ -6,7 +6,7 @@ import java.util.List;
 
 /**
  * A subscription notification (opcode {@code 0x33}), from its opcode to the end of its item
- * list, as lean-s7commplus {@code Notification.lean} decodes it: the subscription object id,
+ * list, as s7commplus-lean {@code Notification.lean} decodes it: the subscription object id,
  * three reserved words, the credit tick, the sequence number (VLQ), an optional timestamp
  * (present when the next byte is 0) and the change counter, then items up to status {@code 0x00}.
  *

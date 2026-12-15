@@ -10,7 +10,7 @@ import java.util.Map;
 
 /**
  * Password legitimation: the replies a client reads (challenge, protection level) and the
- * exchange a PLC's firmware expects, as lean-s7commplus {@code Legitimation.lean} and
+ * exchange a PLC's firmware expects, as s7commplus-lean {@code Legitimation.lean} and
  * {@code TlsLegitimation.lean} define them (ported there from s7commplus {@code legitimation.py},
  * {@code _session_core.py} and {@code _handshake.py}).
  */

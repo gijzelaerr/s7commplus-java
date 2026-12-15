@@ -7,7 +7,7 @@ bytes, DB3 256 bytes counting up modulo 256.
 With --sessionkey FINGERPRINT the emulator runs a V1 SessionKey session with
 the 20-byte challenge 00..13 and the session key derived from KEY2 (the client
 passes the same key2, see EmulatorTest), and writes the ServerSessionVersion
-struct id as a real CPU 1214C does (as lean-s7commplus integration/sessionkey_emulator.py).
+struct id as a real CPU 1214C does (as s7commplus-lean integration/sessionkey_emulator.py).
 A renewal is accepted with the same key (the client draws key2 the same way
 again and the emulator sends the same challenge). --advertise replaces the
 fingerprint text CreateObject sends; with text that is no fingerprint, and an

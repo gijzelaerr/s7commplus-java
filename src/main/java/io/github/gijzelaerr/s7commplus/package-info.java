@@ -9,7 +9,7 @@
  * {@link io.github.gijzelaerr.s7commplus.S7CommPlusException} or one of its subclasses.
  *
  * <p>The other public classes are the wire codecs the client is built on. Their decoders take
- * untrusted bytes and are checked against the lean-s7commplus conformance corpus.
+ * untrusted bytes and are checked against the s7commplus-lean conformance corpus.
  *
  * <p>Test this library only against an isolated, non-safety-critical controller.
  */

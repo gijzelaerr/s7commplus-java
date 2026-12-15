@@ -32,7 +32,7 @@ public final class DataType {
 
     /**
      * The size of an array element of a fixed-size datatype, or 0 when arrays of it are not
-     * accepted (as {@code arrayElementSize} in lean-s7commplus {@code Tree.lean}).
+     * accepted (as {@code arrayElementSize} in s7commplus-lean {@code Tree.lean}).
      */
     public static int arrayElementSize(int datatype) {
         switch (datatype) {

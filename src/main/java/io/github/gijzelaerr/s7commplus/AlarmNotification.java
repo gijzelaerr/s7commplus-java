@@ -5,7 +5,7 @@ import java.util.Collections;
 import java.util.List;
 
 /**
- * A notification of an alarm subscription (lean-s7commplus {@code Alarm.lean}): a notification
+ * A notification of an alarm subscription (s7commplus-lean {@code Alarm.lean}): a notification
  * head without data-change values and, when the next byte is present and not 0, the alarm part:
  * the alarm subscription id, a reserved word, the return value {@code 0x81} and object trees
  * while the next byte is {@code 0xA1}.
