@@ -12,7 +12,7 @@ import java.util.StringJoiner;
 import java.util.TreeMap;
 
 /**
- * Decoder oracle for the lean-s7commplus conformance corpus: {@code KIND HEX} lines in,
+ * Decoder oracle for the s7commplus-lean conformance corpus: {@code KIND HEX} lines in,
  * {@code ok RESULT CONSUMED} or {@code err} out, as {@code DecodeMain.lean} answers. Kinds this
  * library does not decode yet answer {@code err}.
  */

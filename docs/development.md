@@ -40,19 +40,19 @@ byte for byte against it. Regenerate them after moving `EMULATOR_PIN`:
 
 ## Conformance corpus
 
-`CORPUS_PIN` is the [lean-s7commplus](https://github.com/gijzelaerr/lean-s7commplus) commit whose
+`CORPUS_PIN` is the [s7commplus-lean](https://github.com/gijzelaerr/s7commplus-lean) commit whose
 `conformance/v1` corpus this library must pass; `CORPUS_KINDS` lists the decoder kinds it
 implements. CI runs:
 
 ```console
-git clone https://github.com/gijzelaerr/lean-s7commplus .corpus
+git clone https://github.com/gijzelaerr/s7commplus-lean .corpus
 git -C .corpus checkout "$(cat CORPUS_PIN)"
 python .corpus/integration/conformance.py check-oracle --kinds "$(cat CORPUS_KINDS)" \
     java -cp target/classes io.github.gijzelaerr.s7commplus.DecodeOracle
 ```
 
 The `Corpus bump` workflow opens a pull request each day the corpus changes. A protocol bug is
-fixed by adding a corpus case in lean-s7commplus first: it then fails here, in the other ports and
+fixed by adding a corpus case in s7commplus-lean first: it then fails here, in the other ports and
 in s7commplus until each is fixed.
 
 ## Code layout

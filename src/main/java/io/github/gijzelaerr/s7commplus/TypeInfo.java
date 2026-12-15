@@ -6,7 +6,7 @@ import java.util.List;
 
 /**
  * The vartype ({@code 0xAB}) and varname ({@code 0xAC}) lists of a type object, as
- * lean-s7commplus {@code TypeInfo.lean} decodes them: blocks that each start with a big-endian
+ * s7commplus-lean {@code TypeInfo.lean} decodes them: blocks that each start with a big-endian
  * 16-bit length, closed by a block of length 0. The first block of a vartype list starts with a
  * 4-byte FirstId. An element must end exactly at its block's end.
  */

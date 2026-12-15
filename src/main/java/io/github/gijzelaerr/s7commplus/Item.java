@@ -7,7 +7,7 @@ import java.util.List;
 
 /**
  * One element of an object tree, read as a flat sequence with a stack of open objects and
- * structs (lean-s7commplus {@code Tree.lean}):
+ * structs (s7commplus-lean {@code Tree.lean}):
  *
  * <ul>
  *   <li>{@code A1} relation id (big-endian), class id, class flags, attribute id (VLQs) and,
