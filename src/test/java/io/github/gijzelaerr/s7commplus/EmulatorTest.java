@@ -866,4 +866,16 @@ class EmulatorTest {
             readAndWrite(client);
         }
     }
+
+    /** A CPU 1512SP F-1 PN FW V1.8.4 closes the connection on the first family-00 key and accepts the second. */
+    @Test
+    void probeReconnectsAfterAResetAndTriesTheNextKey() throws Exception {
+        String[] arguments = {"--sessionkey", "00:181B7B0847D11694", "--advertise", "none", "--reset-wrong-key", "--device",
+            "1;6ES7 512-1SK01-0AB0 ;V1.8"};
+        try (Emulator emulator = new Emulator(arguments); Client client = emulator.connect()) {
+            assertEquals("00:181B7B0847D11694", client.connection().sessionKeyFingerprint());
+            assertEquals(Protocol.V2, client.connection().qualifierVersion());
+            readAndWrite(client);
+        }
+    }
 }
