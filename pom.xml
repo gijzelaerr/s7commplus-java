@@ -6,7 +6,7 @@
 
   <groupId>io.github.gijzelaerr</groupId>
   <artifactId>s7commplus</artifactId>
-  <version>0.1.0</version>
+  <version>0.1.1-SNAPSHOT</version>
   <packaging>jar</packaging>
 
   <name>s7commplus</name>
