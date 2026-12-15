@@ -238,9 +238,19 @@ public final class Connection implements AutoCloseable {
         return createObjectReply;
     }
 
-    /** The ObjectQualifier layout data requests use: the negotiated protocol version. */
+    /**
+     * The ObjectQualifier layout data requests (and data and alarm subscription deletes) use: V2 on
+     * a V1 SessionKey session, else the negotiated protocol version (s7commplus
+     * {@code object_qualifier_version} with its default V1 SessionKey profile, and
+     * {@code write_delete_qualifier_version}). A CPU 1512SP F-1 PN FW V1.8.4 resets the
+     * connection on a V1-layout GetMultiVariables and accepts the V2 one.
+     */
     public int qualifierVersion() {
-        return protocolVersion;
+        return qualifierVersion(protocolVersion, sessionKey != null);
+    }
+
+    static int qualifierVersion(int protocolVersion, boolean sessionKeyActive) {
+        return sessionKeyActive && protocolVersion == Protocol.V1 ? Protocol.V2 : protocolVersion;
     }
 
     byte[] omsSecret() {

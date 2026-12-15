@@ -51,6 +51,26 @@ KEY2 = bytes(range(100, 124))
 class SessionKeyServer(S7CommPlusServer):
     advertise: str | None = None
     paom = b"1;6ES7 215-1AG40-0XB0 ;V4.2"
+    # Close the connection instead of answering a session setup with a wrong key, as a
+    # CPU 1512SP F-1 PN FW V1.8.4 does with the first family-00 key it is offered.
+    reset_wrong_key = False
+    _reset_pending = False
+
+    def _handle_set_multi_variables(self, seq_num: int, session_id: int, request_data: bytes) -> bytes:
+        if (
+            self.reset_wrong_key
+            and self._is_session_setup_write(request_data)
+            and not self._is_valid_session_key_setup(request_data)
+        ):
+            self._reset_pending = True
+        return super()._handle_set_multi_variables(seq_num, session_id, request_data)
+
+    def _process_request(self, *args, **kwargs):  # type: ignore[no-untyped-def]
+        response, rst = super()._process_request(*args, **kwargs)
+        if self._reset_pending:
+            self._reset_pending = False
+            return None, True
+        return response, rst
 
     def _handle_create_object(self, seq_num: int, request_data: bytes) -> bytes:
         response = super()._handle_create_object(seq_num, request_data)
@@ -155,6 +175,7 @@ def main() -> None:
     parser.add_argument("--comments", action="store_true")
     parser.add_argument("--rst-after-read", action="store_true")
     parser.add_argument("--advertise", help="the fingerprint text CreateObject advertises, e.g. a bare family")
+    parser.add_argument("--reset-wrong-key", action="store_true", help="close the connection on a wrong SessionKey")
     args = parser.parse_args()
 
     options: dict[str, object] = {"protocol_version": ProtocolVersion(args.version), "max_response_pdu": args.max_pdu}
@@ -176,6 +197,7 @@ def main() -> None:
         options["renewal_session_keys"] = [derive_session_key(KEY2, CHALLENGE)] * 8
         keyed = SessionKeyServer(**options)  # type: ignore[arg-type]
         keyed.advertise = args.advertise
+        keyed.reset_wrong_key = args.reset_wrong_key
         if args.device is not None:
             keyed.paom = args.device.encode()
         server: S7CommPlusServer = keyed
