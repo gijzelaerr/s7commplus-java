@@ -56,6 +56,9 @@ try (Client client = new Client()) {
 ## License
 
 MIT. The V1 SessionKey code derives from [HarpoS7](https://github.com/bonk-dev/HarpoS7) (MIT, see
-[LICENSE-HarpoS7](LICENSE-HarpoS7)). The zlib preset dictionaries in
-[`zlib_dicts/`](src/main/resources/io/github/gijzelaerr/s7commplus/zlib_dicts) come from
-thomas-v2/S7CommPlusDriver under the LGPL-3.0 (see its `NOTICE-S7CommPlusDriver`).
+[LICENSE-HarpoS7](LICENSE-HarpoS7)).
+
+The zlib preset dictionaries that `getComments()` and block interface descriptions need come from
+thomas-v2/S7CommPlusDriver under the LGPL-3.0, so they ship in a separate, optional artifact
+(classifier `zlib-dicts`, see the [usage guide](docs/usage.md#program-information)); the main jar
+is MIT only.

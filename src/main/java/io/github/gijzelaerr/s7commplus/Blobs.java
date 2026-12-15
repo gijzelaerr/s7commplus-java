@@ -9,12 +9,16 @@ import java.nio.ByteBuffer;
 import java.nio.charset.CharacterCodingException;
 import java.nio.charset.CodingErrorAction;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.logging.Logger;
+import java.util.zip.Adler32;
 import java.util.zip.DataFormatException;
 import java.util.zip.Inflater;
 import javax.xml.XMLConstants;
@@ -28,8 +32,10 @@ import org.xml.sax.SAXException;
  * The zlib-compressed XML documents S7-1200/1500 PLCs send in EXPLORE replies (interface
  * descriptions, comments, block headers), a port of s7commplus {@code blob_decompressor}. Most
  * are compressed against one of 19 Siemens preset dictionaries, which the zlib header names by
- * Adler-32; they are bundled under {@code zlib_dicts/} (extracted from thomas-v2/S7CommPlusDriver,
- * LGPL-3.0; see {@code zlib_dicts/NOTICE-S7CommPlusDriver}).
+ * Adler-32. The dictionaries come from thomas-v2/S7CommPlusDriver under the LGPL-3.0, so the
+ * main jar does not contain them: add the {@code zlib-dicts} classifier artifact of this library
+ * to the class path, or call {@link #loadDictionaries(Path)} with a folder that holds them.
+ * Without them, decompressing a stream that names a dictionary throws.
  */
 public final class Blobs {
     private Blobs() {}
@@ -58,7 +64,9 @@ public final class Blobs {
     };
 
     private static final Map<Long, Preset> PRESETS;
-    private static final Map<Long, byte[]> DICTIONARIES = new LinkedHashMap<>();
+    private static final Map<Long, String> FILES = new LinkedHashMap<>();
+    private static final Map<Long, byte[]> DICTIONARIES = new ConcurrentHashMap<>();
+    private static final java.util.concurrent.atomic.AtomicBoolean WARNED_MISSING = new java.util.concurrent.atomic.AtomicBoolean();
 
     static {
         Map<Long, Preset> presets = new LinkedHashMap<>();
@@ -69,16 +77,11 @@ public final class Blobs {
             long adler = Long.parseLong(stem.substring(0, first), 16);
             presets.put(adler, new Preset(adler, stem.substring(first + 1, last).replace('_', ' '),
                     Long.parseLong(stem.substring(last + 1), 16)));
+            FILES.put(adler, file);
             try (InputStream in = Blobs.class.getResourceAsStream("zlib_dicts/" + file)) {
-                if (in == null) {
-                    throw new IllegalStateException("Missing preset dictionary " + file);
+                if (in != null) {
+                    store(adler, in.readAllBytes());
                 }
-                byte[] bytes = in.readAllBytes();
-                int end = bytes.length;
-                while (end > 0 && bytes[end - 1] == '\n') {
-                    end--; // as s7commplus reads them: rstrip(b"\n")
-                }
-                DICTIONARIES.put(adler, java.util.Arrays.copyOf(bytes, end));
             } catch (IOException e) {
                 throw new UncheckedIOException(e);
             }
@@ -86,9 +89,54 @@ public final class Blobs {
         PRESETS = Collections.unmodifiableMap(presets);
     }
 
-    /** The bundled preset dictionaries, by Adler-32. */
+    private static void store(long adler, byte[] bytes) {
+        int end = bytes.length;
+        while (end > 0 && bytes[end - 1] == '\n') {
+            end--; // as s7commplus reads them: rstrip(b"\n")
+        }
+        DICTIONARIES.put(adler, java.util.Arrays.copyOf(bytes, end));
+    }
+
+    /** The preset dictionaries the PLCs use, by Adler-32, whether loaded or not. */
     public static Map<Long, Preset> presets() {
         return PRESETS;
+    }
+
+    /** Whether the dictionary with this Adler-32 is loaded. */
+    public static boolean dictionaryLoaded(long adler) {
+        return DICTIONARIES.containsKey(adler);
+    }
+
+    /**
+     * Loads the preset dictionaries from a folder holding the S7CommPlusDriver files under their
+     * usual names (for example {@code 4b8416f0_IntfDesc_90000001.xml}). Files whose content does not
+     * match the Adler-32 in their name are refused.
+     *
+     * @param dir the folder
+     * @return the number of dictionaries loaded
+     * @throws IOException if a file cannot be read or does not match its Adler-32
+     */
+    public static int loadDictionaries(Path dir) throws IOException {
+        int loaded = 0;
+        for (Map.Entry<Long, String> entry : FILES.entrySet()) {
+            Path file = dir.resolve(entry.getValue());
+            if (!Files.isRegularFile(file)) {
+                continue;
+            }
+            byte[] bytes = Files.readAllBytes(file);
+            int end = bytes.length;
+            while (end > 0 && bytes[end - 1] == '\n') {
+                end--;
+            }
+            Adler32 adler = new Adler32();
+            adler.update(bytes, 0, end);
+            if (adler.getValue() != entry.getKey()) {
+                throw new IOException(String.format("%s does not match its Adler-32 %08x", file, entry.getKey()));
+            }
+            store(entry.getKey(), bytes);
+            loaded++;
+        }
+        return loaded;
     }
 
     private static long u32(byte[] data, int offset) {
@@ -112,6 +160,12 @@ public final class Blobs {
             long adler = u32(data, offset + 2);
             byte[] dictionary = DICTIONARIES.get(adler);
             if (dictionary == null) {
+                Preset known = PRESETS.get(adler);
+                if (known != null) {
+                    throw new S7CommPlusException(String.format("zlib preset dictionary %s (adler32=0x%08x) is not loaded: add"
+                            + " io.github.gijzelaerr:s7commplus with classifier zlib-dicts to the class path, or call"
+                            + " Blobs.loadDictionaries", known.kind(), adler));
+                }
                 throw new S7CommPlusException(String.format("Unknown zlib preset dictionary: adler32=0x%08x", adler));
             }
             inflater = new Inflater(true);
@@ -183,6 +237,10 @@ public final class Blobs {
     public static List<PresetStream> presetStreams(byte[] data) {
         List<PresetStream> streams = new ArrayList<>();
         for (Header header : presetHeaders(data)) {
+            if (!DICTIONARIES.containsKey(header.preset().adler()) && !WARNED_MISSING.getAndSet(true)) {
+                LOG.warning("zlib preset dictionaries are not loaded, so comments and interface descriptions are"
+                        + " skipped: add io.github.gijzelaerr:s7commplus with classifier zlib-dicts to the class path");
+            }
             String text;
             try {
                 text = decompress(data, header.offset());

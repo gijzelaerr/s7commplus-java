@@ -3,16 +3,20 @@ package io.github.gijzelaerr.s7commplus;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.RecordComponent;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Map;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
 
 /**
  * Block properties and zlib blobs against s7commplus: src/test/resources/block_properties.txt
@@ -106,5 +110,20 @@ class BlockPropertiesTest {
         assertThrows(S7CommPlusException.class, () -> Blobs.decompress(ByteWriter.unhex("787d01020304ffff"), 0));
         assertThrows(S7CommPlusException.class, () -> Blobs.decompress(ByteWriter.unhex("789c2bc849cccc53b0"), 0));
         assertThrows(S7CommPlusException.class, () -> Blobs.parseXml("<!DOCTYPE x [<!ENTITY e SYSTEM \"file:///etc/passwd\">]><x>&e;</x>"));
+    }
+
+    @Test
+    void dictionariesLoadFromAFolder(@TempDir Path dir) throws IOException {
+        for (Blobs.Preset preset : Blobs.presets().values()) {
+            assertTrue(Blobs.dictionaryLoaded(preset.adler()), preset.kind()); // the test class path has them
+        }
+        String file = "4b8416f0_IntfDesc_90000001.xml";
+        try (InputStream in = Blobs.class.getResourceAsStream("zlib_dicts/" + file)) {
+            Files.write(dir.resolve(file), in.readAllBytes());
+        }
+        assertEquals(1, Blobs.loadDictionaries(dir));
+        Files.writeString(dir.resolve(file), "not the dictionary");
+        assertThrows(IOException.class, () -> Blobs.loadDictionaries(dir));
+        assertEquals(0, Blobs.loadDictionaries(dir.resolve("missing")));
     }
 }
