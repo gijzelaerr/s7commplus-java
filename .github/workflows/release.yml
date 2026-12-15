@@ -45,7 +45,9 @@ jobs:
           S7COMMPLUS_REQUIRE_EMULATOR: "1"
           MAVEN_CENTRAL_USERNAME: ${{ secrets.MAVEN_CENTRAL_USERNAME }}
           MAVEN_CENTRAL_PASSWORD: ${{ secrets.MAVEN_CENTRAL_PASSWORD }}
-          MAVEN_GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
         run: |
+          # The signing key may have no passphrase: then GPG_PASSPHRASE is not set.
+          if [ -n "$GPG_PASSPHRASE" ]; then export MAVEN_GPG_PASSPHRASE="$GPG_PASSPHRASE"; fi
           mvn -B -Prelease deploy \
             -Dproject.build.outputTimestamp="$(git log -1 --format=%cI)"
