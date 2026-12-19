@@ -105,6 +105,11 @@ final class FrameReader {
         return new Message(version, data.toByteArray());
     }
 
+    /** Whether every byte received so far has been read. */
+    boolean drained() {
+        return start == buffer.length;
+    }
+
     /** Consumes a {@code 72 VER 00 00} trailer if one is already buffered. */
     private void skipTrailer(int version) {
         if (buffer.length - start >= 4 && at(0) == Protocol.PROTOCOL_ID && at(1) == version && at(2) == 0 && at(3) == 0) {

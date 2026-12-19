@@ -846,35 +846,64 @@ public final class Connection implements AutoCloseable {
         }
     }
 
+    /** What a message that arrives while the client waits for a reply is. */
+    enum Incoming {
+        /** The reply, or a message too short for a response header, which its check refuses. */
+        REPLY,
+        /** A reply to one of the 32767 requests before the awaited one, to skip. */
+        STALE,
+        /** A subscription or alarm notification, to queue. */
+        NOTIFICATION
+    }
+
+    /**
+     * Sorts a message that arrives while the client waits for the reply with sequence number
+     * {@code seq} (s7commplus {@code _sort_incoming}, s7commplus-lean {@code sortIncoming}).
+     *
+     * @throws S7CommPlusException for an opcode that is neither a response nor a notification
+     */
+    static Incoming sortIncoming(byte[] data, int seq) throws S7CommPlusException {
+        if (data.length < 10) {
+            return Incoming.REPLY;
+        }
+        int opcode = data[0] & 0xff;
+        if (opcode == Protocol.OPCODE_NOTIFICATION) {
+            return Incoming.NOTIFICATION;
+        }
+        if (opcode != Protocol.OPCODE_RESPONSE && opcode != Protocol.OPCODE_RESPONSE2) {
+            throw new S7CommPlusException(String.format("Unexpected S7CommPlus opcode 0x%02X while waiting for a response", opcode));
+        }
+        int replySequence = ((data[7] & 0xff) << 8) | (data[8] & 0xff);
+        int distance = (seq - replySequence) & 0xffff;
+        return distance > 0 && distance < 0x8000 ? Incoming.STALE : Incoming.REPLY;
+    }
+
     /** Receives the reply with this function and sequence number, queueing notifications on the way. */
     private byte[] receiveReply(int function, int seq) throws IOException {
         int stale = 0;
         while (true) {
             byte[] data = readMessage();
-            if (data.length < 10) {
-                throw new S7CommPlusException("Response too short");
-            }
-            int opcode = data[0] & 0xff;
-            if (opcode == Protocol.OPCODE_NOTIFICATION) {
+            Incoming kind = sortIncoming(data, seq);
+            if (kind == Incoming.NOTIFICATION) {
                 if (notifications.size() >= MAX_QUEUED_NOTIFICATIONS) {
                     notifications.removeFirst();
                 }
                 notifications.addLast(data);
                 continue;
             }
-            if (opcode != Protocol.OPCODE_RESPONSE && opcode != Protocol.OPCODE_RESPONSE2) {
-                throw new S7CommPlusException(String.format("Unexpected S7CommPlus opcode 0x%02X while waiting for a response", opcode));
-            }
-            int replyFunction = ((data[3] & 0xff) << 8) | (data[4] & 0xff);
-            int replySequence = ((data[7] & 0xff) << 8) | (data[8] & 0xff);
-            int distance = (seq - replySequence) & 0xffff;
-            if (distance > 0 && distance < 0x8000) {
-                LOG.warning("Ignoring stale S7CommPlus response sequence " + replySequence + " while waiting for " + seq);
+            if (kind == Incoming.STALE) {
+                LOG.warning("Ignoring stale S7CommPlus response sequence " + (((data[7] & 0xff) << 8) | (data[8] & 0xff))
+                        + " while waiting for " + seq);
                 if (++stale > MAX_STALE_RESPONSES) {
                     throw new S7CommPlusException("Too many stale S7CommPlus responses while waiting for sequence " + seq);
                 }
                 continue;
             }
+            if (data.length < 10) {
+                throw new S7CommPlusException("Response too short");
+            }
+            int replyFunction = ((data[3] & 0xff) << 8) | (data[4] & 0xff);
+            int replySequence = ((data[7] & 0xff) << 8) | (data[8] & 0xff);
             if (replyFunction != function && replyFunction != Protocol.Function.ERROR) {
                 throw new S7CommPlusException(String.format(
                         "Response function mismatch: expected function=0x%04X, got function=0x%04X", function, replyFunction));
@@ -956,7 +985,7 @@ public final class Connection implements AutoCloseable {
     }
 
     /** A message's application data: after the integrity envelope of a V3 frame. */
-    private static byte[] applicationData(FrameReader.Message message) throws S7CommPlusException {
+    static byte[] applicationData(FrameReader.Message message) throws S7CommPlusException {
         byte[] data = message.data();
         if (message.version() == Protocol.V3 && data.length > 0) {
             int hashLength = data[0] & 0xff;

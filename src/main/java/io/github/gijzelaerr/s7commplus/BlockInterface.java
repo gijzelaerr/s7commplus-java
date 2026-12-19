@@ -185,17 +185,65 @@ public record BlockInterface(List<Member> members, String source, Set<String> re
         return out.length() == 0 ? null : out.toString();
     }
 
-    /** Python's {@code int(text)} for the decimal and hexadecimal numbers the documents carry. */
+    private static boolean pyAsciiSpace(char c) {
+        return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0b || c == 0x0c || (c >= 0x1c && c <= 0x1f);
+    }
+
+    /**
+     * Python's {@code int(text, radix)} for radix 10 or 16 (a {@code 0x} prefix allowed in 16),
+     * with single underscores between digits; null where Python raises, and for any character
+     * outside ASCII (s7commplus-lean {@code pyInt}).
+     */
+    static java.math.BigInteger pyBigInt(String text, int radix) {
+        int b = 0;
+        int e = text.length();
+        for (int i = 0; i < e; i++) {
+            if (text.charAt(i) >= 0x80) {
+                return null;
+            }
+        }
+        while (b < e && pyAsciiSpace(text.charAt(b))) {
+            b++;
+        }
+        while (e > b && pyAsciiSpace(text.charAt(e - 1))) {
+            e--;
+        }
+        boolean negative = false;
+        if (b < e && (text.charAt(b) == '-' || text.charAt(b) == '+')) {
+            negative = text.charAt(b) == '-';
+            b++;
+        }
+        if (radix == 16 && e - b >= 2 && text.charAt(b) == '0' && (text.charAt(b + 1) == 'x' || text.charAt(b + 1) == 'X')) {
+            b += 2;
+            if (b < e && text.charAt(b) == '_') {
+                b++;
+            }
+        }
+        if (b == e) {
+            return null;
+        }
+        StringBuilder digits = new StringBuilder();
+        for (int i = b; i < e; i++) {
+            char c = text.charAt(i);
+            if (c == '_' && i > b && i + 1 < e && text.charAt(i + 1) != '_') {
+                continue;
+            }
+            if (Character.digit(c, radix) < 0) {
+                return null;
+            }
+            digits.append(c);
+        }
+        java.math.BigInteger value = new java.math.BigInteger(digits.toString(), radix);
+        return negative ? value.negate() : value;
+    }
+
+    /** {@link #pyBigInt} as a long. */
     static long pyInt(String text, int radix) throws S7CommPlusException {
-        String t = text.strip().replace("_", "");
-        if (radix == 16 && (t.startsWith("0x") || t.startsWith("0X"))) {
-            t = t.substring(2);
+        java.math.BigInteger value = pyBigInt(text, radix);
+        if (value == null || value.bitLength() > 63) {
+            throw new S7CommPlusException("Invalid number in a block interface: " + text);
         }
-        try {
-            return Long.parseLong(t, radix);
-        } catch (NumberFormatException e) {
-            throw new S7CommPlusException("Invalid number in a block interface: " + text, e);
-        }
+        return value.longValue();
     }
 
     // --- Parsing -------------------------------------------------------------------------------

@@ -16,6 +16,11 @@ public final class Replies {
     /** An S7-1200 wraps a single BOOL or USINT in {@code [value 00 | 00 04 00 00 00 00]}. */
     private static final byte[] SCALAR_SUFFIX = {0x00, 0x04, 0x00, 0x00, 0x00, 0x00};
 
+    /** Block.KnowhowProtected. */
+    static final long BLOCK_KNOWHOW_PROTECTED = 0x9dc;
+    /** Block.Unlinked. */
+    static final long BLOCK_UNLINKED = 0x9df;
+
     private Replies() {}
 
     /** Raises when a payload's leading return value is not 0. */
@@ -187,7 +192,11 @@ public final class Replies {
         }
     }
 
-    /** A block name: UTF-16BE when it holds a zero byte, else one byte per character. */
+    /**
+     * An object name such as a block name (s7commplus {@code decode_object_name}, issue #325):
+     * UTF-16BE when it holds a zero byte, else UTF-8, or Latin-1 when it is not valid UTF-8; trailing
+     * NULs removed.
+     */
     static String blockName(byte[] value) {
         boolean wide = false;
         for (byte b : value) {
@@ -196,7 +205,15 @@ public final class Replies {
                 break;
             }
         }
-        String name = new String(value, wide ? StandardCharsets.UTF_16BE : StandardCharsets.ISO_8859_1);
+        String name;
+        if (wide) {
+            name = new String(value, StandardCharsets.UTF_16BE);
+        } else {
+            name = Legitimation.strictUtf8(value);
+            if (name == null) {
+                name = new String(value, StandardCharsets.ISO_8859_1);
+            }
+        }
         int end = name.length();
         while (end > 0 && name.charAt(end - 1) == 0) {
             end--;
@@ -227,12 +244,13 @@ public final class Replies {
                     offset += classId.consumed();
                     offset += Vlq.decodeUInt32(reply, offset).consumed();
                     offset += Vlq.decodeUInt32(reply, offset).consumed();
-                    stack.push(new Object[] {rid, classId.value(), "", null});
+                    stack.push(new Object[] {rid, classId.value(), "", null, null, false, false});
                 } else if (tag == Protocol.Element.TERMINATING_OBJECT) {
                     offset++;
                     if (!stack.isEmpty()) {
                         Object[] o = stack.pop();
-                        objects.add(new Client.ProgramObject((Long) o[0], (Long) o[1], (String) o[2], (Long) o[3]));
+                        objects.add(new Client.ProgramObject((Long) o[0], (Long) o[1], (String) o[2], (Long) o[3], (Long) o[4],
+                                (Boolean) o[5], (Boolean) o[6]));
                     }
                 } else if (tag == Protocol.Element.ATTRIBUTE) {
                     offset++;
@@ -253,8 +271,30 @@ public final class Replies {
                     if (stack.isEmpty()) {
                         continue;
                     }
+                    byte[] bytes = value.bytes();
+                    boolean scalar = (flags & 0x10) == 0;
                     if (id.value() == Protocol.Ids.OBJECT_VARIABLE_TYPE_NAME) {
-                        stack.peek()[2] = blockName(value.bytes());
+                        stack.peek()[2] = blockName(bytes);
+                    } else if (id.value() == BlockProperties.BLOCK_BLOCK_LANGUAGE) {
+                        // a fixed-width USINT or UINT by firmware, never a VLQ
+                        if (scalar && datatype == DataType.USINT && bytes.length >= 1) {
+                            stack.peek()[4] = (long) (bytes[0] & 0xff);
+                        } else if (scalar && (datatype == DataType.UINT || datatype == DataType.WORD) && bytes.length >= 2) {
+                            stack.peek()[4] = (long) ((bytes[0] & 0xff) << 8 | (bytes[1] & 0xff));
+                        }
+                    } else if (id.value() == BLOCK_KNOWHOW_PROTECTED) {
+                        // A WORD, 0 when not protected (lab, 2026-12-17); any other form counts as protected.
+                        boolean integer = datatype == DataType.USINT || datatype == DataType.UINT || datatype == DataType.UDINT
+                                || datatype == DataType.BYTE || datatype == DataType.WORD || datatype == DataType.DWORD;
+                        boolean any = false;
+                        for (byte b : bytes) {
+                            any |= b != 0;
+                        }
+                        stack.peek()[5] = scalar && integer ? any : true;
+                    } else if (id.value() == BLOCK_UNLINKED) {
+                        if (bytes.length > 0) {
+                            stack.peek()[6] = bytes[0] != 0;
+                        }
                     } else if (id.value() == Protocol.Ids.BLOCK_BLOCK_NUMBER && value.bytes().length > 0
                             && (flags & 0x10) == 0 && (datatype == DataType.UINT || datatype == DataType.UDINT)) {
                         long number = 0;
