@@ -253,29 +253,40 @@ public final class Comments extends AbstractMap<String, String> {
             } catch (S7CommPlusException e) {
                 throw new S7CommPlusException(kind + " document is not well-formed XML: " + e.getMessage(), e);
             }
-            for (Element comment : BlockInterface.iter(root, "Comment")) {
-                String value = BlockInterface.get(comment, key);
-                if (value == null) {
-                    skipped++;
-                    continue;
-                }
-                Map<String, String> texts = new LinkedHashMap<>();
-                for (Element entry : BlockInterface.iter(comment, "DictEntry")) {
-                    String text = BlockInterface.text(entry);
-                    if (text != null) {
-                        texts.put(BlockInterface.get(entry, "Language", ""), text);
-                    }
-                }
-                if (!texts.isEmpty()) {
-                    comments.computeIfAbsent(value, k -> new LinkedHashMap<>()).putAll(texts);
-                }
-            }
+            skipped += addLineComments(root, key, comments);
         }
         if (skipped > 0) {
             int count = skipped;
             LOG.fine(() -> "Skipping " + count + " comments without a " + key + " attribute");
         }
         return comments;
+    }
+
+    /**
+     * Adds the comments of one LineComm or TagLineComm document: per {@code key} value, its texts
+     * by language, a later text for the same language winning. Returns how many comments had no
+     * {@code key}.
+     */
+    static int addLineComments(Element root, String key, Map<String, Map<String, String>> comments) {
+        int skipped = 0;
+        for (Element comment : BlockInterface.iter(root, "Comment")) {
+            String value = BlockInterface.get(comment, key);
+            if (value == null) {
+                skipped++;
+                continue;
+            }
+            Map<String, String> texts = new LinkedHashMap<>();
+            for (Element entry : BlockInterface.iter(comment, "DictEntry")) {
+                String text = BlockInterface.text(entry);
+                if (text != null) {
+                    texts.put(BlockInterface.get(entry, "Language", ""), text);
+                }
+            }
+            if (!texts.isEmpty()) {
+                comments.computeIfAbsent(value, k -> new LinkedHashMap<>()).putAll(texts);
+            }
+        }
+        return skipped;
     }
 
     /**
@@ -296,53 +307,32 @@ public final class Comments extends AbstractMap<String, String> {
          *     nothing is added then
          */
         public void add(byte[] reply) throws S7CommPlusException {
-            Deque<TypeInfoTree.PObject> pending = new ArrayDeque<>();
-            try {
-                int offset = Vlq.decodeUInt64(reply, 0).consumed();
-                while (offset < reply.length && (reply[offset] & 0xff) != Protocol.Element.START_OF_OBJECT) {
-                    offset++;
-                }
-                if (offset < reply.length) {
-                    pending.addAll(TypeInfoTree.parseObjects(reply, offset));
-                }
-            } catch (DecodeException | RuntimeException e) {
-                throw new S7CommPlusException("EXPLORE payload is truncated or malformed: " + e.getMessage(), e);
-            } catch (StackOverflowError e) {
-                throw new S7CommPlusException("EXPLORE payload nests too deep", e);
-            }
-            Map<Long, String> areaNames = new HashMap<>();
-            for (TypeInfoTree.ProcessArea area : TypeInfoTree.PROCESS_AREAS) {
-                areaNames.put(area.accessRid(), area.name());
-            }
-            while (!pending.isEmpty()) {
-                TypeInfoTree.PObject obj = pending.removeFirst();
-                pending.addAll(obj.objects);
-                long rid = obj.relationId;
-                String name = objectName(obj.attributes.getOrDefault(Protocol.Ids.OBJECT_VARIABLE_TYPE_NAME, new byte[0]));
-                boolean area = areaNames.containsKey(rid);
-                if (!area && !(!name.isEmpty() && BLOCK_CLASS_IDS.contains(obj.classId))) {
-                    continue;
-                }
-                if (obj.classId == Protocol.Ids.DB_CLASS_RID && (rid & 0xffff0000L) == Protocol.Ids.DB_ACCESS_AREA_BASE) {
-                    roots.add(name);
-                }
+            for (Candidate candidate : candidates(reply)) {
                 // a version precedes each stream and a checksum follows it, so the streams are searched for
                 List<Blobs.PresetStream> streams = new ArrayList<>();
-                for (long attribute : ATTRIBUTES) {
-                    streams.addAll(Blobs.presetStreams(obj.attributes.getOrDefault(attribute, new byte[0])));
+                for (byte[] document : candidate.documents()) {
+                    streams.addAll(Blobs.presetStreams(document));
                 }
-                if (streams.isEmpty()) {
-                    continue;
+                addStreams(candidate, streams);
+            }
+        }
+
+        /** Adds one block or process area with the documents of its streams. */
+        void addStreams(Candidate candidate, List<Blobs.PresetStream> streams) {
+            if (candidate.root()) {
+                roots.add(candidate.name());
+            }
+            if (streams.isEmpty()) {
+                return;
+            }
+            try {
+                if (candidate.area()) {
+                    areas.put(candidate.relationId(), BlockComments.forArea(streams));
+                } else {
+                    blocks.put(candidate.name(), BlockComments.forBlock(streams));
                 }
-                try {
-                    if (area) {
-                        areas.put(rid, BlockComments.forArea(streams));
-                    } else {
-                        blocks.put(name, BlockComments.forBlock(streams));
-                    }
-                } catch (S7CommPlusException e) {
-                    LOG.warning(String.format("Skipping the comments of object 0x%08X: %s", rid, e.getMessage()));
-                }
+            } catch (S7CommPlusException e) {
+                LOG.warning(String.format("Skipping the comments of object 0x%08X: %s", candidate.relationId(), e.getMessage()));
             }
         }
 
@@ -369,18 +359,57 @@ public final class Comments extends AbstractMap<String, String> {
         }
     }
 
-    /** As s7commplus decodes object names here: UTF-16 when a null byte is present, else Latin-1. */
-    private static String objectName(byte[] raw) {
-        boolean wide = false;
-        for (byte b : raw) {
-            wide |= b == 0;
+    /**
+     * A block or process area of an EXPLORE reply that may hold comments: its RelationId, class,
+     * name, whether it is a process area or a data block (a root of the names), and the values of
+     * {@link #ATTRIBUTES} in that order, empty when absent.
+     */
+    record Candidate(long relationId, long classId, String name, boolean area, boolean root, List<byte[]> documents) {}
+
+    /**
+     * The blocks and process areas of an EXPLORE reply, at any depth, level by level as
+     * s7commplus walks the tree. An attribute sent twice keeps its last value.
+     *
+     * @throws S7CommPlusException if the reply is truncated or its object tree malformed
+     */
+    static List<Candidate> candidates(byte[] reply) throws S7CommPlusException {
+        Deque<TypeInfoTree.PObject> pending = new ArrayDeque<>();
+        try {
+            int offset = Vlq.decodeUInt64(reply, 0).consumed();
+            while (offset < reply.length && (reply[offset] & 0xff) != Protocol.Element.START_OF_OBJECT) {
+                offset++;
+            }
+            if (offset < reply.length) {
+                pending.addAll(TypeInfoTree.parseObjects(reply, offset));
+            }
+        } catch (DecodeException | RuntimeException e) {
+            throw new S7CommPlusException("EXPLORE payload is truncated or malformed: " + e.getMessage(), e);
+        } catch (StackOverflowError e) {
+            throw new S7CommPlusException("EXPLORE payload nests too deep", e);
         }
-        String text = new String(raw, wide ? StandardCharsets.UTF_16BE : StandardCharsets.ISO_8859_1);
-        int end = text.length();
-        while (end > 0 && text.charAt(end - 1) == '\0') {
-            end--;
+        Map<Long, String> areaNames = new HashMap<>();
+        for (TypeInfoTree.ProcessArea area : TypeInfoTree.PROCESS_AREAS) {
+            areaNames.put(area.accessRid(), area.name());
         }
-        return text.substring(0, end);
+        List<Candidate> out = new ArrayList<>();
+        while (!pending.isEmpty()) {
+            TypeInfoTree.PObject obj = pending.removeFirst();
+            pending.addAll(obj.objects);
+            long rid = obj.relationId;
+            // as Replies.programObjects decodes it (s7commplus decode_object_name)
+            String name = Replies.blockName(obj.attributes.getOrDefault(Protocol.Ids.OBJECT_VARIABLE_TYPE_NAME, new byte[0]));
+            boolean area = areaNames.containsKey(rid);
+            if (!area && !(!name.isEmpty() && BLOCK_CLASS_IDS.contains(obj.classId))) {
+                continue;
+            }
+            boolean root = obj.classId == Protocol.Ids.DB_CLASS_RID && (rid & 0xffff0000L) == Protocol.Ids.DB_ACCESS_AREA_BASE;
+            List<byte[]> documents = new ArrayList<>();
+            for (long attribute : ATTRIBUTES) {
+                documents.add(obj.attributes.getOrDefault(attribute, new byte[0]));
+            }
+            out.add(new Candidate(rid, obj.classId, name, area, root, documents));
+        }
+        return out;
     }
 
     /** Resolves each block's comments onto its member names, within the limits. */

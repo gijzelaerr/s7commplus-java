@@ -152,13 +152,22 @@ public final class Blobs {
      *     data (or, without a preset dictionary, is incomplete) or the text is not UTF-8
      */
     public static String decompress(byte[] data, int offset) throws S7CommPlusException {
+        return decompress(data, offset, DICTIONARIES::get, null);
+    }
+
+    /**
+     * {@link #decompress(byte[], int)} with the dictionaries {@code lookup} finds by Adler-32;
+     * {@code truncated}, when given, is set when a preset-dictionary stream is cut short.
+     */
+    private static String decompress(byte[] data, int offset, java.util.function.LongFunction<byte[]> lookup,
+            boolean[] truncated) throws S7CommPlusException {
         int length = data.length - offset;
         Inflater inflater;
         int start;
         boolean preset = length >= 6 && (data[offset] & 0xff) == 0x78 && (data[offset + 1] & 0x20) != 0;
         if (preset) {
             long adler = u32(data, offset + 2);
-            byte[] dictionary = DICTIONARIES.get(adler);
+            byte[] dictionary = lookup.apply(adler);
             if (dictionary == null) {
                 Preset known = PRESETS.get(adler);
                 if (known != null) {
@@ -189,10 +198,16 @@ public final class Blobs {
                         if (!preset) {
                             throw new S7CommPlusException("Incomplete or truncated zlib stream");
                         }
+                        if (truncated != null) {
+                            truncated[0] = true;
+                        }
                         break;
                     }
                 }
                 out.write(buffer, 0, n);
+            }
+            if (truncated != null && truncated[0]) {
+                return "";
             }
             return StandardCharsets.UTF_8.newDecoder()
                     .onMalformedInput(CodingErrorAction.REPORT)
@@ -262,11 +277,41 @@ public final class Blobs {
      * standard header ({@code 78 01}, {@code 78 5E}, {@code 78 9C}, {@code 78 DA}) that decodes.
      */
     public static String findAndDecompress(byte[] data) {
+        return findAndDecompress(data, DICTIONARIES::get, null);
+    }
+
+    /**
+     * {@link #findAndDecompress(byte[])} with the given preset dictionaries instead of the loaded
+     * ones, refusing (null, with {@code refused} set) a reply whose preset-dictionary stream is
+     * cut short: s7commplus takes the part inflated so far, which is no document (s7commplus-lean
+     * {@code ExploreXml.findAndDecompress}). For the conformance oracle.
+     */
+    static String findAndDecompressWith(byte[] data, List<byte[]> dictionaries, boolean[] refused) {
+        java.util.function.LongFunction<byte[]> lookup = adler -> {
+            for (byte[] dictionary : dictionaries) {
+                java.util.zip.Adler32 sum = new java.util.zip.Adler32();
+                sum.update(dictionary);
+                if (sum.getValue() == adler) {
+                    return dictionary;
+                }
+            }
+            return null;
+        };
+        return findAndDecompress(data, lookup, refused);
+    }
+
+    private static String findAndDecompress(byte[] data, java.util.function.LongFunction<byte[]> lookup, boolean[] refused) {
         for (int second : new int[] {0x7d, 0x01, 0x5e, 0x9c, 0xda}) {
             for (int i = 0; i + 1 < data.length; i++) {
                 if ((data[i] & 0xff) == 0x78 && (data[i + 1] & 0xff) == second) {
                     try {
-                        return decompress(data, i);
+                        boolean[] truncated = {false};
+                        String text = decompress(data, i, lookup, refused == null ? null : truncated);
+                        if (truncated[0] && refused != null) {
+                            refused[0] = true;
+                            return null;
+                        }
+                        return text;
                     } catch (S7CommPlusException e) {
                         LOG.fine("Decompression failed at offset " + i + ": " + e.getMessage());
                     }
@@ -281,6 +326,8 @@ public final class Blobs {
     static Document parseXml(String text) throws S7CommPlusException {
         try {
             DocumentBuilderFactory factory = DocumentBuilderFactory.newInstance();
+            // an unbound namespace prefix is an error, as in ElementTree
+            factory.setNamespaceAware(true);
             factory.setFeature("http://apache.org/xml/features/disallow-doctype-decl", true);
             factory.setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true);
             factory.setXIncludeAware(false);

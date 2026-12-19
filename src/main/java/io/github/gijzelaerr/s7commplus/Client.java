@@ -550,10 +550,38 @@ public class Client implements AutoCloseable {
     }
 
     /**
-     * An object of the PLC program: its RelationId, class, name and the block number it sent (null
-     * for objects that are not blocks).
+     * An object of the PLC program: its RelationId, class, name, the block number it sent (null
+     * for objects that are not blocks), and the language, know-how protection and unlinked flag
+     * when the reply carries them ({@link #programObjects} asks only for the name and number).
+     *
+     * @param rid the RelationId
+     * @param classId the ClassId
+     * @param name the ObjectVariableTypeName, or "" when the object has none
+     * @param blockNumber Block.BlockNumber as sent, or null
+     * @param languageCode the Block.BlockLanguage code ({@link BlockProperties#languageName}), or null
+     * @param knowhowProtected whether Block.KnowhowProtected marks the block protected: a non-zero
+     *     integer, or another form
+     * @param unlinked the first byte of Block.Unlinked is non-zero
      */
-    public record ProgramObject(long rid, long classId, String name, Long blockNumber) {
+    public record ProgramObject(long rid, long classId, String name, Long blockNumber, Long languageCode,
+            boolean knowhowProtected, boolean unlinked) {
+        /**
+         * An object without language, protection or unlinked flag.
+         *
+         * @param rid the RelationId
+         * @param classId the ClassId
+         * @param name the ObjectVariableTypeName
+         * @param blockNumber Block.BlockNumber, or null
+         */
+        public ProgramObject(long rid, long classId, String name, Long blockNumber) {
+            this(rid, classId, name, blockNumber, null, false, false);
+        }
+
+        /** The block language name, or null when the reply did not carry it. */
+        public String language() {
+            return languageCode == null ? null : BlockProperties.languageName(languageCode);
+        }
+
         /** A DataBlock: class {@link Protocol.Ids#DB_CLASS_RID} and a RelationId in the DB area. */
         public boolean isDatablock() {
             return classId == Protocol.Ids.DB_CLASS_RID && (rid >>> 16) == 0x8a0e;

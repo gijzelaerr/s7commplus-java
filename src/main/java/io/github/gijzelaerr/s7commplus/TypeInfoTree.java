@@ -745,8 +745,11 @@ public final class TypeInfoTree {
             int optBit = 0;
             long nonoptBit = 0;
             if (node.softdatatype == Softdatatype.BOOL && vte != null) {
-                optBit = vte.attributeBitOffset();
-                nonoptBit = vte.classic() ? vte.nonoptBitOffset() : vte.attributeBitOffset();
+                // A top-level member (POffsetInfoType 8) keeps both bits in the BitoffsetinfoFlags (an
+                // S7-1500, FW V2.9; s7commplus-python #310); a struct member keeps its bit in the AttributeFlags.
+                boolean topLevel = vte.offsetInfoType() == 8;
+                optBit = topLevel ? vte.optBitOffset() : vte.attributeBitOffset();
+                nonoptBit = topLevel || vte.classic() ? vte.nonoptBitOffset() : vte.attributeBitOffset();
             } else if (node.softdatatype == Softdatatype.BBOOL && vte != null) {
                 optBit = vte.optBitOffset();
             }

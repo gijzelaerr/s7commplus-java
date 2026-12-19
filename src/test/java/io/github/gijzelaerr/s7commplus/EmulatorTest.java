@@ -505,11 +505,11 @@ class EmulatorTest {
                 }
                 assertTrue(process.waitFor(60, TimeUnit.SECONDS));
                 assertEquals(0, process.exitValue(), "session_info.py failed");
-                // s7commplus keeps ServerSession.Roles only when Role (299) came too, which the emulator
-                // does not send; Java reports the Roles (305) the emulator does send, as documented
+                // the emulator sends its per-connection session number as ServerSession.Roles (305),
+                // so only that both clients keep one can be compared
                 List<String> ours = new ArrayList<>(sessionInfo(client));
-                assertTrue(ours.remove("server_session_roles\t1"), ours.toString());
-                assertTrue(theirs.remove("server_session_roles\t-"), theirs.toString());
+                assertTrue(ours.removeIf(line -> line.matches("server_session_roles\t\\d+")), ours.toString());
+                assertTrue(theirs.removeIf(line -> line.matches("server_session_roles\t\\d+")), theirs.toString());
                 assertEquals(theirs, ours, String.join(" ", arguments));
             }
         }

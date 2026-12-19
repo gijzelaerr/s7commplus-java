@@ -207,23 +207,10 @@ public record BlockProperties(
         ObjectAttributes object = objectAttributes(reply, relationId);
         Map<Long, Found> a = object.attributes();
         Document identEs = identEs(reply, a.get(BLOCK_IDENT_ES));
-        Map<String, String> header = elementAttributes(identEs, "HeaderData");
         String blockType = BLOCK_TYPES.get(object.classId());
         Long number = unsigned(reply, a.get(Protocol.Ids.BLOCK_BLOCK_NUMBER));
         Long typeInfoRid = rid(reply, a.get(DB_TYPE_INFO_RID));
-        String dbKind = null;
-        String dbTypeName = null;
-        Long dbTypeNumber = null;
-        String datablockType = null;
-        if ("DB".equals(blockType)) {
-            Map<String, String> datablock = elementAttributes(identEs, "DatablockType");
-            datablockType = datablock.get("type");
-            dbKind = datablockKind(datablock, typeInfoRid, number);
-            if (dbKind.equals("instance") || dbKind.equals("udt")) {
-                dbTypeName = datablock.get("ofname");
-                dbTypeNumber = parseLong(datablock.get("ofnumber"));
-            }
-        }
+        IdentEs details = identEs(identEs, blockType, typeInfoRid, number);
         return new BlockProperties(
                 name(reply, a.get(Protocol.Ids.OBJECT_VARIABLE_TYPE_NAME)),
                 number,
@@ -236,15 +223,15 @@ public record BlockProperties(
                 nanoseconds(reply, a.get(BLOCK_LAST_LOADED)),
                 texts(reply, a.get(AS_OBJECT_ES_TITLE)),
                 texts(reply, a.get(AS_OBJECT_ES_COMMENT)),
-                header.get("Author"),
-                header.get("Family"),
-                header.get("Name"),
-                header.get("Version"),
+                details.author(),
+                details.family(),
+                details.userDefinedId(),
+                details.version(),
                 blockType,
-                dbKind,
-                dbTypeName,
-                dbTypeNumber,
-                datablockType,
+                details.dbKind(),
+                details.dbTypeName(),
+                details.dbTypeNumber(),
+                details.datablockType(),
                 typeInfoRid);
     }
 
@@ -279,15 +266,37 @@ public record BlockProperties(
         return "unknown";
     }
 
+    /** Python's {@code int(text)}, or null where it raises or the number does not fit a Long. */
     private static Long parseLong(String text) {
-        if (text == null) {
-            return null;
+        java.math.BigInteger value = text == null ? null : BlockInterface.pyBigInt(text, 10);
+        return value == null || value.bitLength() > 63 ? null : value.longValue();
+    }
+
+    /**
+     * What an IdentES document says of a block: its header (author, family, user-defined id,
+     * version) and, for a data block, the DatablockType type, the kind, and the FB or UDT name and
+     * number. The document is null when the block has none.
+     */
+    record IdentEs(String author, String family, String userDefinedId, String version, String datablockType, String dbKind,
+            String dbTypeName, Long dbTypeNumber) {}
+
+    static IdentEs identEs(Document identEs, String blockType, Long typeInfoRid, Long number) {
+        Map<String, String> header = elementAttributes(identEs, "HeaderData");
+        String dbKind = null;
+        String dbTypeName = null;
+        Long dbTypeNumber = null;
+        String datablockType = null;
+        if ("DB".equals(blockType)) {
+            Map<String, String> datablock = elementAttributes(identEs, "DatablockType");
+            datablockType = datablock.get("type");
+            dbKind = datablockKind(datablock, typeInfoRid, number);
+            if (dbKind.equals("instance") || dbKind.equals("udt")) {
+                dbTypeName = datablock.get("ofname");
+                dbTypeNumber = parseLong(datablock.get("ofnumber"));
+            }
         }
-        try {
-            return Long.parseLong(text.strip().replace("_", ""));
-        } catch (NumberFormatException e) {
-            return null;
-        }
+        return new IdentEs(header.get("Author"), header.get("Family"), header.get("Name"), header.get("Version"),
+                datablockType, dbKind, dbTypeName, dbTypeNumber);
     }
 
     private static int find(byte[] data, byte[] needle, int from) {
@@ -430,25 +439,13 @@ public record BlockProperties(
 
     private static String name(byte[] reply, Found found) {
         byte[] value = value(reply, found, DataType.WSTRING);
-        if (value == null) {
-            return null;
-        }
-        boolean wide = false;
-        for (byte b : value) {
-            wide |= b == 0;
-        }
-        // as s7commplus reads it: a null byte means UTF-16, else UTF-8
-        String text = new String(value, wide ? StandardCharsets.UTF_16BE : StandardCharsets.UTF_8);
-        int end = text.length();
-        while (end > 0 && text.charAt(end - 1) == '\0') {
-            end--;
-        }
-        return text.substring(0, end);
+        // as s7commplus decode_object_name reads it (issue #325)
+        return value == null ? null : Replies.blockName(value);
     }
 
-    /** A sparse WString array keyed by LCID plus one, as {language tag: text}. */
-    private static Map<String, String> texts(byte[] reply, Found found) throws S7CommPlusException {
-        Map<String, String> out = new LinkedHashMap<>();
+    /** The non-empty texts of a sparse WString array keyed by LCID plus one: each LCID and the bytes sent. */
+    private static List<Map.Entry<Long, byte[]>> rawTexts(byte[] reply, Found found) throws S7CommPlusException {
+        List<Map.Entry<Long, byte[]>> out = new java.util.ArrayList<>();
         if (found == null || arrayKind(found.flags()) != SPARSE || found.datatype() != DataType.WSTRING) {
             return out;
         }
@@ -461,12 +458,29 @@ public record BlockProperties(
                 }
                 byte[] text = PValue.decodeBody(DataType.WSTRING, in).rawBytes();
                 if (text.length > 0) {
-                    out.put(languageTag(key - 1), new String(text, StandardCharsets.UTF_8));
+                    out.add(Map.entry((key - 1) & 0xffffffffL, text));
                 }
             }
         } catch (DecodeException e) {
             throw new S7CommPlusException("EXPLORE reply has a malformed text array: " + e.getMessage(), e);
         }
+    }
+
+    /** A sparse WString array keyed by LCID plus one, as {language tag: text}. */
+    private static Map<String, String> texts(byte[] reply, Found found) throws S7CommPlusException {
+        Map<String, String> out = new LinkedHashMap<>();
+        for (Map.Entry<Long, byte[]> text : rawTexts(reply, found)) {
+            out.put(languageTag(text.getKey()), new String(text.getValue(), StandardCharsets.UTF_8));
+        }
+        return out;
+    }
+
+    /**
+     * The title ({@link #AS_OBJECT_ES_TITLE}) or comment texts of the object {@code relationId} as
+     * sent: each LCID and the WString's bytes, in order.
+     */
+    static List<Map.Entry<Long, byte[]>> rawTexts(byte[] reply, long relationId, long attribute) throws S7CommPlusException {
+        return rawTexts(reply, objectAttributes(reply, relationId).attributes().get(attribute));
     }
 
     /** The IdentES document of the block, or null. */

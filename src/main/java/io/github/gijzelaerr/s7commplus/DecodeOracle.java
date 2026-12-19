@@ -95,10 +95,16 @@ public final class DecodeOracle {
                     String text = alarmText(n);
                     return text == null ? "err" : "ok " + text + " " + in.offset();
                 }
-                default:
-                    return "err";
+                case "alarmrecords":
+                    return OracleKinds.alarmRecords(data);
+                case "reflist":
+                    return OracleKinds.referenceList(data);
+                default: {
+                    String text = OracleKinds.answer(kind, data);
+                    return text == null ? "err" : "ok " + text + " 0";
+                }
             }
-        } catch (DecodeException e) {
+        } catch (DecodeException | java.io.IOException | RuntimeException e) {
             return "err";
         }
     }
