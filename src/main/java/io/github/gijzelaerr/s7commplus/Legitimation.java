@@ -205,6 +205,84 @@ public final class Legitimation {
         return found;
     }
 
+    /** The index past the upper-case ASCII prefix at {@code at}, matched in any case, or -1. */
+    private static int skipPrefix(int[] field, int at, String prefix) {
+        if (at + prefix.length() > field.length) {
+            return -1;
+        }
+        for (int i = 0; i < prefix.length(); i++) {
+            int c = field[at + i];
+            if (c >= 'a' && c <= 'z') {
+                c -= 32;
+            }
+            if (c != prefix.charAt(i)) {
+                return -1;
+            }
+        }
+        return at + prefix.length();
+    }
+
+    private static int skipSpaces(int[] field, int at) {
+        while (at < field.length && isAsciiSpace(field[at])) {
+            at++;
+        }
+        return at;
+    }
+
+    /**
+     * The series digit of an order number as s7commplus {@code _parse_paom_string} picks it: 5 for a SINUMERIK ONE
+     * (6FC5 5xx, 6FC5 317), the 2 or 5 after 6AG2 for a SIPLUS RAIL number, else {@link #modelSeries}; or -1.
+     */
+    static int orderNumberSeries(int[] field) {
+        int at = skipPrefix(field, 0, "6FC5");
+        if (at >= 0) {
+            at = skipSpaces(field, at);
+            if (at + 2 < field.length
+                    && ((field[at] == '5' && isAsciiDigit(field[at + 1]) && isAsciiDigit(field[at + 2]))
+                            || (field[at] == '3' && field[at + 1] == '1' && field[at + 2] == '7'))) {
+                return '5';
+            }
+        }
+        at = skipPrefix(field, skipSpaces(field, 0), "6AG2");
+        if (at >= 0) {
+            at = skipSpaces(field, at);
+            if (at + 2 < field.length && (field[at] == '2' || field[at] == '5') && isAsciiDigit(field[at + 1])
+                    && isAsciiDigit(field[at + 2])) {
+                return field[at];
+            }
+        }
+        return modelSeries(field);
+    }
+
+    private static boolean isAsciiLetter(int c) {
+        return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z');
+    }
+
+    /**
+     * Whether an order number is an S7-1200 G2's, as s7commplus {@code _S7_1200_G2_ORDER_NUMBER} matches it: an
+     * S7-1200 number (21x) whose second group has a 5 in its fourth place (6ES7 214-1AH50-0XB0, 6ES7 216-1AL51-0XB0,
+     * 6AG1 214-1AF50-2XB0).
+     */
+    static boolean isS71200G2(int[] field) {
+        int at = skipSpaces(field, 0);
+        if (at >= field.length || field[at] != '6') {
+            return false;
+        }
+        int next = skipPrefix(field, at + 1, "ES7");
+        if (next < 0) {
+            next = skipPrefix(field, at + 1, "AG");
+            if (next < 0 || next >= field.length || !isAsciiDigit(field[next])) {
+                return false;
+            }
+            next++;
+        }
+        int p = skipSpaces(field, next);
+        return p + 10 <= field.length && field[p] == '2' && field[p + 1] == '1' && isAsciiDigit(field[p + 2])
+                && field[p + 3] == '-' && isAsciiDigit(field[p + 4]) && isAsciiLetter(field[p + 5])
+                && isAsciiLetter(field[p + 6]) && field[p + 7] == '5' && isAsciiDigit(field[p + 8])
+                && field[p + 9] == '-';
+    }
+
     /** {@code major * 100 + minor} of a field that is exactly V or S, 1-2 digits, a dot and 1-4 digits; or -1. */
     static int firmwareNumber(int[] field) {
         if (field.length == 0 || "VvSs".indexOf(field[0]) < 0) {
@@ -244,16 +322,15 @@ public final class Legitimation {
         if (fields.length < 3) {
             return null;
         }
-        int series = modelSeries(fields[1].codePoints().toArray());
+        int[] model = fields[1].codePoints().toArray();
+        int series = orderNumberSeries(model);
         int firmware = firmwareNumber(fields[fields.length - 1].codePoints().toArray());
         if (series < 0 || firmware < 0) {
             return null;
         }
-        StringBuilder upper = new StringBuilder();
-        text.codePoints().forEach(c -> upper.appendCodePoint(c >= 'a' && c <= 'z' ? c - 32 : c));
         if (series == '5') {
             return firmware < 209 ? null : firmware < 301 ? Mode.LEGACY : Mode.NEW;
-        } else if (series == '2' && upper.indexOf("50-0XB0") >= 0) {
+        } else if (series == '2' && isS71200G2(model)) {
             return Mode.NEW;
         } else if (series == '2') {
             return firmware < 403 ? null : firmware < 407 ? Mode.LEGACY : Mode.NEW;

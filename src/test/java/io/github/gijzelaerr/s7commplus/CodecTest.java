@@ -89,6 +89,21 @@ class CodecTest {
         assertEquals(Legitimation.Mode.LEGACY, Legitimation.decideMode("1;6ES7 512-1CK01-0AB0;V2.9"));
         assertEquals(Legitimation.Mode.NEW, Legitimation.decideMode("1;6ES7 512-1CK01-0AB0;V3.1"));
         assertEquals(null, Legitimation.decideMode("1;6ES7 214-1AG40-0XB0;V4.2"));
+        // S7-1200 G2, SIPLUS RAIL and SINUMERIK ONE numbers of TIA Portal V21.1's catalog.
+        String[][] modes = {
+            {"1;6ES7 212-1AE50-0XB0 ;V1.0", "NEW"}, {"1;6ES7 216-1AL51-0XB0;V4.2", "NEW"},
+            {"1;6ES7 217-1AM51-0XB0 ;V4.2", "NEW"}, {"1;6AG1 214-1AH50-7XB0;V4.2", "NEW"},
+            {"1;6AG1 214-1AF50-2XB0;V4.2", "NEW"}, {"1;6AG2 214-1HH50-4XB0;V4.1", "NEW"},
+            {"1; 6ag1 214-1ah50-7xb0;V4.2", "NEW"}, {"1;6AG2 212-1AE40-1XB0;V4.2", null},
+            {"1;6AG2 214-1AG40-1XB0;V4.7", "NEW"}, {"1;6AG2 516-3FP03-4AB0;V3.0", "LEGACY"},
+            {"1;6AG2 516-3FP03-4AB0;V4.2", "NEW"}, {"1;6AG1 214-1AG40-2XB0;V4.2", null},
+            {"1;60S7 212-1AE50-0XB0 ;V1.0", null}, {"1;6FC5 518-4FP00-5AB1;V3.1", "NEW"},
+            {"1;6FC5 317-4AA01-0AB0;V2.9", "LEGACY"}, {"1;6FC5 371-0AA30-0AA0;V3.1", null},
+        };
+        for (String[] row : modes) {
+            Legitimation.Mode expected = row[1] == null ? null : Legitimation.Mode.valueOf(row[1]);
+            assertEquals(expected, Legitimation.decideMode(row[0]), row[0]);
+        }
         assertEquals(Legitimation.Mode.NEW, Legitimation.decideMode("1;6ES7 212-1AE50-0XB0;V1.0"));
     }
 }
