@@ -582,9 +582,13 @@ public class Client implements AutoCloseable {
             return languageCode == null ? null : BlockProperties.languageName(languageCode);
         }
 
-        /** A DataBlock: class {@link Protocol.Ids#DB_CLASS_RID} and a RelationId in the DB area. */
+        /**
+         * A data block: class {@link Protocol.Ids#DB_CLASS_RID}, or {@link Protocol.Ids#TECHNOLOGY_OBJECT_CLASS_RID} for a
+         * technology object's DB, and a RelationId in the DB area.
+         */
         public boolean isDatablock() {
-            return classId == Protocol.Ids.DB_CLASS_RID && (rid >>> 16) == 0x8a0e;
+            return (classId == Protocol.Ids.DB_CLASS_RID || classId == Protocol.Ids.TECHNOLOGY_OBJECT_CLASS_RID)
+                    && (rid >>> 16) == 0x8a0e;
         }
 
         /** The block number, or for a data block without one the low 16 bits of its RelationId. */

@@ -1,6 +1,7 @@
 package io.github.gijzelaerr.s7commplus;
 
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -89,6 +90,24 @@ class BlockPropertiesTest {
         assertEquals(Instant.parse("2026-12-12T18:56:15.546246001Z"), loaded.lastLoaded());
         assertThrows(S7CommPlusException.class, () -> BlockProperties.parse(ByteWriter.unhex("00a18a0e000a"), 0x8a0e000aL));
         assertThrows(S7CommPlusException.class, () -> BlockProperties.parse(ByteWriter.unhex("00"), 0x8a0e000aL));
+    }
+
+    @Test
+    void technologyObject() throws IOException {
+        // The SpeedAxis of a CPU 1512SP F-1 PN FW V4.1.6: DB 333, ClassId 4600, type info 0x02040035 (lab, 2026-12-17)
+        BlockProperties props = BlockProperties.parse(ByteWriter.unhex(
+                "000000000305a18a0e014da3782800a38169001505417869735fa2"), 0x8a0e014dL);
+        assertEquals("DB", props.blockType());
+        assertEquals("technology_object", BlockProperties.datablockKind(Map.of(), 0x02040035L, 333L));
+        assertEquals("technology_object",
+                BlockProperties.datablockKind(Map.of("type", "IDBofFBT", "oftype", "FBT"), 0x02040035L, 333L));
+        assertEquals("instance", BlockProperties.datablockKind(Map.of(), 0x02050087L, 30000L)); // an F-runtime DB
+        Client.ProgramObject axis = new Client.ProgramObject(0x8a0e014dL, Protocol.Ids.TECHNOLOGY_OBJECT_CLASS_RID,
+                "SpeedAxis_1", null);
+        assertTrue(axis.isDatablock());
+        assertEquals(333L, axis.number());
+        assertFalse(new Client.ProgramObject(0x02040035L, Protocol.Ids.TECHNOLOGY_OBJECT_CLASS_RID, "", null)
+                .isDatablock());
     }
 
     @Test
