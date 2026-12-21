@@ -39,7 +39,8 @@ import org.w3c.dom.NodeList;
  * @param userDefinedId header "User-defined ID"
  * @param version header "Version"
  * @param blockType {@code DB}, {@code FB}, {@code FC} or {@code OB} from the object's class
- * @param dbKind for a data block {@code global}, {@code instance}, {@code udt} or {@code unknown}
+ * @param dbKind for a data block {@code global}, {@code instance}, {@code udt}, {@code technology_object} or
+ *     {@code unknown}
  * @param dbTypeName the FB of an instance DB or the UDT of a typed DB
  * @param dbTypeNumber that FB's or UDT's number
  * @param datablockType the IdentES {@code DatablockType} type as sent, e.g. {@code SharedDB}
@@ -95,7 +96,7 @@ public record BlockProperties(
 
     /** The block type of each ClassId seen for a block object. */
     static final Map<Long, String> BLOCK_TYPES = Map.of(
-            Protocol.Ids.DB_CLASS_RID, "DB", 2578L, "FB", 2579L, "FC",
+            Protocol.Ids.DB_CLASS_RID, "DB", Protocol.Ids.TECHNOLOGY_OBJECT_CLASS_RID, "DB", 2578L, "FB", 2579L, "FC",
             2640L, "OB", // a cyclic-interrupt OB, unverified
             2647L, "OB"); // a program-cycle OB
 
@@ -235,7 +236,7 @@ public record BlockProperties(
                 typeInfoRid);
     }
 
-    private static String datablockKind(Map<String, String> datablock, Long typeInfoRid, Long number) {
+    static String datablockKind(Map<String, String> datablock, Long typeInfoRid, Long number) {
         String type = datablock.get("type");
         if (type != null) {
             String oftype = datablock.get("oftype");
@@ -248,6 +249,9 @@ public record BlockProperties(
             if (type.equals("DBOfType") && "UDT".equals(oftype)) {
                 return "udt";
             }
+            if (type.equals("IDBofFBT") && "FBT".equals(oftype)) {
+                return "technology_object";
+            }
             return "unknown";
         }
         if (typeInfoRid == null) {
@@ -257,11 +261,14 @@ public record BlockProperties(
         if (area == 0x9200 && number != null && (typeInfoRid & 0xffff) == number) {
             return "global";
         }
-        if (area == 0x9300) {
+        if (area == 0x9300 || area == 0x0205) { // 0x0205: instance DBs of system FBs, such as the F-runtime's
             return "instance";
         }
         if (area == 0x91fd || area == 0x91ff) {
             return "udt";
+        }
+        if (area == 0x0204) { // a SpeedAxis, the only technology object seen
+            return "technology_object";
         }
         return "unknown";
     }

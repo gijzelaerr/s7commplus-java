@@ -110,6 +110,8 @@ public final class Protocol {
 
         public static final long BLOCK_BLOCK_NUMBER = 0x9d9;
         public static final long DB_CLASS_RID = 2574;
+        /** ClassId of a technology object's data block, such as a SpeedAxis (DB 333 of a CPU 1512SP F-1 PN FW V4.1.6). */
+        public static final long TECHNOLOGY_OBJECT_CLASS_RID = 4600;
         public static final long EFFECTIVE_PROTECTION_LEVEL = 1842;
         public static final long SERVER_SESSION_REQUEST = 303;
         public static final long SERVER_SESSION_RESPONSE = 304;
