@@ -45,7 +45,7 @@ public final class Alarms {
     static final long SUBSCRIPTION_REFERENCE_TRIGGER_MODE = 1005;
     static final long SUBSCRIPTION_DELAY_TIME = 1050;
 
-    private static final Pattern S7_1200_ORDER_NUMBER = Pattern.compile("(?:^|;)\\s*(?:6ES7|6AG1) 21\\d-");
+    static final Pattern S7_1200_ORDER_NUMBER = Pattern.compile("(?:^|;)\\s*(?:6ES7|6AG1) 21\\d-");
     private static final Pattern ASSOCIATED_VALUE_TOKEN = Pattern.compile("@(\\d+)(%[^@]+)@");
 
     /** The texts of one alarm in one language (a Windows LCID, such as 1033 for US English). */

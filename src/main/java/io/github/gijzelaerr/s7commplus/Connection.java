@@ -389,7 +389,7 @@ public final class Connection implements AutoCloseable {
     /**
      * The family to probe when the PLC sends a challenge but no key id: an S7-1500 (a CPU 1512SP
      * F-1 PN on FW V1.8.4 does, and accepts the S7-1500 key TIA Portal sends; s7commplus
-     * {@code _unadvertised_key_family}).
+     * {@code _unadvertised_key_family}) or an S7-1200 (a CPU 1215C on FW V4.0; see {@link #blobKeySigns}).
      */
     private KeyFamily unadvertisedKeyFamily() {
         if (tlsActive || createObjectReply.publicKeyFingerprint() != null || createObjectReply.sessionChallenge() == null
@@ -397,7 +397,27 @@ public final class Connection implements AutoCloseable {
             return null;
         }
         String device = Legitimation.sessionVersionString(serverSessionVersion);
-        return device != null && S7_1500_ORDER_NUMBER.matcher(device).find() ? KeyFamily.S7_1500 : null;
+        if (device == null) {
+            return null;
+        }
+        if (S7_1500_ORDER_NUMBER.matcher(device).find()) {
+            return KeyFamily.S7_1500;
+        }
+        return Alarms.S7_1200_ORDER_NUMBER.matcher(device).find() ? KeyFamily.S7_1200 : null;
+    }
+
+    /**
+     * Whether the key inside the SecurityKey blob signs the V3 frames, not the one derived from it: on
+     * an S7-1200 that advertises no key. A CPU 1215C (6ES7 215-1HG40-0XB0) on FW V4.0 resets the
+     * connection on the derived key (gijzelaerr/s7commplus-python#335); the only CPU seen to do so.
+     */
+    private boolean blobKeySigns() {
+        return unadvertisedKeyFamily() == KeyFamily.S7_1200;
+    }
+
+    private SessionKey.Handshake authenticate(byte[] challenge, String fingerprint, byte[] key2) {
+        return blobKeySigns() ? SessionKey.authenticateBlobKey(challenge, fingerprint, key2)
+                : SessionKey.authenticate(challenge, fingerprint, key2);
     }
 
     private int nextSequence() {
@@ -477,7 +497,7 @@ public final class Connection implements AutoCloseable {
             LOG.info("SessionKey auth: no bundled public key for " + fingerprint);
             return null;
         }
-        SessionKey.Handshake handshake = SessionKey.authenticate(challenge, fingerprint, key2);
+        SessionKey.Handshake handshake = authenticate(challenge, fingerprint, key2);
         sessionKeyFingerprint = fingerprint;
         keyPublicKey = handshake.publicKey();
         keyFamily = handshake.family();
@@ -501,9 +521,11 @@ public final class Connection implements AutoCloseable {
         if (handshake != null && handshake.family() == KeyFamily.PLCSIM) {
             version = Requests.patchPlcsimSessionVersion(version);
         }
+        // TIA Portal sends the V2 qualifier when the blob's key signs; that CPU is only tested with it.
+        int qualifierVersion = handshake != null && blobKeySigns() ? Protocol.V2 : protocolVersion;
         int seq = nextSequence();
         byte[] request = ByteWriter.concat(requestHeader(Protocol.Function.SET_MULTI_VARIABLES, seq, sessionId, 0x34),
-                Requests.sessionSetupPayload(sessionId, version, protocolVersion, handshake == null ? null : securityKey(handshake)));
+                Requests.sessionSetupPayload(sessionId, version, qualifierVersion, handshake == null ? null : securityKey(handshake)));
         link.send(frame(Protocol.V2, request));
         byte[] payload = receiveReply(Protocol.Function.SET_MULTI_VARIABLES, seq);
         if (payload.length == 0) {
@@ -656,7 +678,7 @@ public final class Connection implements AutoCloseable {
         if (challenge.length != 20) {
             throw new S7CommPlusException("SessionKey renewal returned an unexpected " + challenge.length + "-byte challenge");
         }
-        SessionKey.Handshake handshake = SessionKey.authenticate(challenge, sessionKeyFingerprint, testKey2);
+        SessionKey.Handshake handshake = authenticate(challenge, sessionKeyFingerprint, testKey2);
         byte[] answer = sendRequest(Protocol.Function.SET_VARIABLE,
                 Requests.setVariablePayload(sessionId, Protocol.Ids.SESSION_SETUP_LEGITIMATION, securityKey(handshake)), 4);
         checkSetVariableReply(answer, false);

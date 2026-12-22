@@ -30,6 +30,16 @@ public final class SessionKey {
         return authenticate(challenge, fingerprint, key2, Bytes.RandomSource.SECURE);
     }
 
+    /**
+     * As {@link #authenticate(byte[], String, byte[])}, for a PLC that verifies frames with the key
+     * inside the blob: the session key is key2 itself. A CPU 1215C on FW V4.0 does.
+     */
+    public static Handshake authenticateBlobKey(byte[] challenge, String fingerprint, byte[] key2) {
+        byte[] key = key2 != null ? Arrays.copyOf(key2, 24) : Bytes.RandomSource.SECURE.next(24);
+        Handshake derived = authenticate(challenge, fingerprint, key);
+        return new Handshake(derived.blob(), key, derived.publicKey(), derived.family());
+    }
+
     static Handshake authenticate(byte[] challenge, String fingerprint, byte[] key2, Bytes.RandomSource random) {
         if (challenge.length < 18) {
             throw new IllegalArgumentException("challenge must be at least 18 bytes");
