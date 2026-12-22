@@ -867,6 +867,17 @@ class EmulatorTest {
         }
     }
 
+    /** A CPU 1215C on FW V4.0 advertises no key and verifies frames with the key inside the blob. */
+    @Test
+    void unadvertisedS71200KeyIsProbedAndTheBlobKeySigns() throws Exception {
+        String[] arguments = {"--sessionkey", "01:BD426B091F08731A", "--advertise", "none", "--blob-key-signs", "--device",
+            "1;6ES7 215-1HG40-0XB0 ;V4.0"};
+        try (Emulator emulator = new Emulator(arguments); Client client = emulator.connect()) {
+            assertEquals("01:BD426B091F08731A", client.connection().sessionKeyFingerprint());
+            readAndWrite(client);
+        }
+    }
+
     /** A CPU 1512SP F-1 PN FW V1.8.4 closes the connection on the first family-00 key and accepts the second. */
     @Test
     void probeReconnectsAfterAResetAndTriesTheNextKey() throws Exception {
