@@ -368,7 +368,7 @@ public class Client implements AutoCloseable {
                 continue;
             }
             spec.callbacks().forEach(callback -> subscriptions.addCallback(id, callback));
-            subscriptions.markRestored(spec.subscriptionId());
+            subscriptions.markRestored(spec);
             restored.put(spec.subscriptionId(), id);
         }
         return new Subscriptions.RestoreResult(restored, failed);

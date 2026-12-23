@@ -77,11 +77,43 @@ class SubscriptionTest {
         registry.clear();
         registry.clear(); // nothing live: keeps what the first clear remembered
         assertEquals(List.of(new Subscriptions.Spec(5, List.of(a), 250, 20, 7, 3, List.of(callback))), registry.pendingRestore());
-        registry.markRestored(5);
+        registry.markRestored(registry.pendingRestore().get(0));
         assertEquals(List.of(), registry.pendingRestore());
         registry.register(7, List.of(a), 100, 3, 10, 5, 10);
         registry.clear();
         registry.forgetPendingRestore();
         assertEquals(List.of(), registry.pendingRestore());
+    }
+
+    private static List<Integer> pendingQueueSizes(Subscriptions.Registry registry) {
+        return registry.pendingRestore().stream().map(Subscriptions.Spec::queueSize).toList();
+    }
+
+    @Test
+    void waitingSubscriptionsSurviveAnotherLostSession() {
+        // s7commplus-python #317: one that could not be restored yet, then others live when the next session ends.
+        Subscriptions.Registry registry = new Subscriptions.Registry();
+        registry.register(5, 1, 10, 5, 1);
+        registry.clear();
+        registry.register(6, 1, 10, 5, 2);
+        registry.clear();
+        assertEquals(List.of(1, 2), pendingQueueSizes(registry));
+    }
+
+    @Test
+    void waitingSubscriptionsWithTheSameOldIdStayApart() {
+        // s7commplus-python #318: ids are per session, so the PLC gives the same id again.
+        Subscriptions.Registry registry = new Subscriptions.Registry();
+        registry.register(5, 1, 10, 5, 1);
+        registry.clear();
+        registry.register(5, 1, 10, 5, 2);
+        registry.unregister(5); // deletes the live one only
+        assertEquals(List.of(1), pendingQueueSizes(registry));
+        registry.register(5, 1, 10, 5, 3);
+        registry.register(6, 1, 10, 5, 4);
+        registry.clear();
+        assertEquals(List.of(1, 3, 4), pendingQueueSizes(registry));
+        registry.markRestored(registry.pendingRestore().get(1));
+        assertEquals(List.of(1, 4), pendingQueueSizes(registry));
     }
 }
