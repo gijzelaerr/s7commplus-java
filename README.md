@@ -25,14 +25,14 @@ Maven:
 <dependency>
   <groupId>io.github.gijzelaerr</groupId>
   <artifactId>s7commplus</artifactId>
-  <version>0.1.0</version>
+  <version>0.2.0</version>
 </dependency>
 ```
 
 Gradle:
 
 ```kotlin
-implementation("io.github.gijzelaerr:s7commplus:0.1.0")
+implementation("io.github.gijzelaerr:s7commplus:0.2.0")
 ```
 
 ## Quick start

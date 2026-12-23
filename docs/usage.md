@@ -135,7 +135,7 @@ are not in the main jar. Add them as a second dependency:
 <dependency>
   <groupId>io.github.gijzelaerr</groupId>
   <artifactId>s7commplus</artifactId>
-  <version>0.1.0</version>
+  <version>0.2.0</version>
   <classifier>zlib-dicts</classifier>
 </dependency>
 ```
