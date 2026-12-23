@@ -338,7 +338,9 @@ public final class Subscriptions {
         private final Set<Long> retired = new HashSet<>();
         long unmatched;
 
-        private final Map<Long, Spec> restorable = new LinkedHashMap<>();
+        // In the order they were lost. Ids are per session: one waiting from an earlier session can
+        // equal the id of a live one, so this is not keyed by id.
+        private final List<Spec> restorable = new ArrayList<>();
 
         void register(long id, int changeCounter, int creditLimit, int creditStep, int queueSize) {
             register(id, List.of(), 100, changeCounter, creditLimit, creditStep, queueSize);
@@ -373,15 +375,12 @@ public final class Subscriptions {
         }
 
         /**
-         * Drops every subscription, remembering the live ones so they can be recreated. A second
-         * clear with nothing live keeps what the first remembered.
+         * Drops every subscription, remembering the live ones so they can be recreated. What an
+         * earlier clear remembered and is not recreated yet stays remembered.
          */
         void clear() {
-            if (!states.isEmpty()) {
-                restorable.clear();
-                states.forEach((id, state) -> restorable.put(id, new Spec(id, state.items, state.cycleMs, state.creditLimit,
-                        state.creditStep, state.queueSize, state.callbacks)));
-            }
+            states.forEach((id, state) -> restorable.add(new Spec(id, state.items, state.cycleMs, state.creditLimit,
+                    state.creditStep, state.queueSize, state.callbacks)));
             states.clear();
             orphans.clear();
             retired.clear();
@@ -397,11 +396,12 @@ public final class Subscriptions {
 
         /** Subscriptions lost with the last session and not recreated yet. */
         List<Spec> pendingRestore() {
-            return List.copyOf(restorable.values());
+            return List.copyOf(restorable);
         }
 
-        void markRestored(long oldId) {
-            restorable.remove(oldId);
+        /** Stops remembering {@code restored}, one of {@link #pendingRestore}: by identity, as two can be equal. */
+        void markRestored(Spec restored) {
+            restorable.removeIf(spec -> spec == restored);
         }
 
         void forgetPendingRestore() {
