@@ -3,6 +3,7 @@ package io.github.gijzelaerr.s7commplus;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetAddress;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.net.SocketTimeoutException;
@@ -29,6 +30,9 @@ public final class IsoTcpTransport implements AutoCloseable {
     private OutputStream out;
     private int dstRef;
     private int pduSize = 240;
+    private int timeout;
+    /** A byte {@link #waitReadable} read ahead, or -1. */
+    private int ahead = -1;
 
     /** The COTP called-TSAP identities of an S7CommPlus client. */
     public enum ConnectionType {
@@ -65,12 +69,10 @@ public final class IsoTcpTransport implements AutoCloseable {
 
     /** Opens the TCP connection and runs the COTP handshake within {@code timeoutMillis}. */
     public void connect(int timeoutMillis) throws IOException {
-        socket = new Socket();
-        socket.setTcpNoDelay(true);
-        socket.setKeepAlive(true);
+        ahead = -1;
         try {
-            socket.connect(new InetSocketAddress(host, port), timeoutMillis);
-            socket.setSoTimeout(timeoutMillis);
+            socket = connectTcp(timeoutMillis);
+            setTimeout(timeoutMillis);
             in = socket.getInputStream();
             out = socket.getOutputStream();
             ByteWriter cr = new ByteWriter().u8(COTP_CR).u16(0).u16(1).u8(0)
@@ -85,6 +87,33 @@ public final class IsoTcpTransport implements AutoCloseable {
             close();
             throw e instanceof S7CommPlusException ? e : new S7CommPlusException("COTP connect to " + host + ":" + port + " failed: " + e.getMessage(), e);
         }
+    }
+
+    /** The first TCP connection one of the host's addresses accepts. */
+    private Socket connectTcp(int timeoutMillis) throws IOException {
+        long deadline = System.nanoTime() + timeoutMillis * 1_000_000L;
+        IOException failure = null;
+        for (InetAddress address : InetAddress.getAllByName(host)) {
+            // 0 is Java's "no timeout"
+            long remaining = timeoutMillis == 0 ? 0 : (deadline - System.nanoTime()) / 1_000_000L;
+            if (timeoutMillis != 0 && remaining <= 0) {
+                break;
+            }
+            Socket candidate = new Socket();
+            try {
+                candidate.setTcpNoDelay(true);
+                candidate.setKeepAlive(true);
+                candidate.connect(new InetSocketAddress(address, port), (int) remaining);
+                return candidate;
+            } catch (IOException e) {
+                candidate.close();
+                failure = e;
+            }
+        }
+        if (failure == null || failure instanceof SocketTimeoutException) {
+            throw new S7CommPlusException.TimeoutException("TCP connect to " + host + ":" + port + " timed out");
+        }
+        throw failure;
     }
 
     private void parseConnectionConfirm(byte[] data) throws S7CommPlusException {
@@ -119,9 +148,39 @@ public final class IsoTcpTransport implements AutoCloseable {
 
     /** Sets the read timeout of one frame. */
     public void setTimeout(int millis) throws IOException {
+        timeout = millis;
         if (socket != null) {
             socket.setSoTimeout(millis);
         }
+    }
+
+    /** Waits up to {@code millis} for the peer to send something; a timeout leaves the connection open. */
+    boolean waitReadable(int millis) throws IOException {
+        if (!connected()) {
+            throw new S7CommPlusException.ConnectionLostException("Connection lost");
+        }
+        try {
+            if (ahead >= 0 || in.available() > 0) {
+                return true;
+            }
+            // Only a read tells a closed connection from a silent one.
+            socket.setSoTimeout(Math.max(1, millis));
+            try {
+                ahead = in.read();
+            } catch (SocketTimeoutException e) {
+                return false;
+            } finally {
+                socket.setSoTimeout(timeout);
+            }
+        } catch (IOException e) {
+            close();
+            throw new S7CommPlusException.ConnectionLostException("Receive failed: " + e.getMessage(), e);
+        }
+        if (ahead < 0) {
+            close();
+            throw new S7CommPlusException.ConnectionLostException("Connection closed by peer");
+        }
+        return true;
     }
 
     private void writeTpkt(byte[] payload) throws IOException {
@@ -136,6 +195,10 @@ public final class IsoTcpTransport implements AutoCloseable {
     private byte[] readExact(int count) throws IOException {
         byte[] buffer = new byte[count];
         int read = 0;
+        if (ahead >= 0 && count > 0) {
+            buffer[read++] = (byte) ahead;
+            ahead = -1;
+        }
         while (read < count) {
             int n;
             try {

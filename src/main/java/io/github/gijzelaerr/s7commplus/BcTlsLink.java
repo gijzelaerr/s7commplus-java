@@ -50,15 +50,17 @@ final class BcTlsLink implements SecureLink {
     private static final class Client extends DefaultTlsClient {
         private final TlsOptions options;
         private final javax.net.ssl.X509TrustManager trust;
+        private final String host;
         private byte[] omsSecret;
         private byte[] peerFingerprint;
         private boolean complete;
         private IOException certificateFailure;
 
-        Client(TlsOptions options, javax.net.ssl.X509TrustManager trust) {
+        Client(TlsOptions options, javax.net.ssl.X509TrustManager trust, String host) {
             super(new BcTlsCrypto(new SecureRandom()));
             this.options = options;
             this.trust = trust;
+            this.host = host;
         }
 
         @Override
@@ -97,7 +99,11 @@ final class BcTlsLink implements SecureLink {
                             throw new GeneralSecurityException("PLC presented no certificate");
                         }
                         trust.checkServerTrusted(chain, "UNKNOWN");
+                        TlsLink.checkHost(options, chain[0], host);
                         peerFingerprint = Crypto.sha256(chain[0].getEncoded());
+                    } catch (S7CommPlusException e) {
+                        certificateFailure = e;
+                        throw e;
                     } catch (GeneralSecurityException e) {
                         certificateFailure = new S7CommPlusException("PLC TLS certificate rejected: " + e.getMessage(), e);
                         throw certificateFailure;
@@ -123,7 +129,7 @@ final class BcTlsLink implements SecureLink {
         }
     }
 
-    static BcTlsLink start(IsoTcpTransport transport, TlsOptions options) throws IOException {
+    static BcTlsLink start(IsoTcpTransport transport, TlsOptions options, String host) throws IOException {
         javax.net.ssl.X509TrustManager trust;
         try {
             trust = TlsLink.trustManager(options);
@@ -133,7 +139,7 @@ final class BcTlsLink implements SecureLink {
         if (options.clientCertificate != null) {
             throw new S7CommPlusException("Client certificates are not supported on BouncyCastle's TLS; use JDK 25 or later");
         }
-        BcTlsLink link = new BcTlsLink(transport, new Client(options, trust));
+        BcTlsLink link = new BcTlsLink(transport, new Client(options, trust, host));
         try {
             link.protocol.connect(link.client);
             link.flush();
@@ -176,8 +182,47 @@ final class BcTlsLink implements SecureLink {
 
     @Override
     public void send(byte[] data) throws IOException {
-        protocol.writeApplicationData(data, 0, data.length);
-        flush();
+        if (protocol.isClosed()) {
+            throw new S7CommPlusException.ConnectionLostException("TLS session closed by peer");
+        }
+        try {
+            protocol.writeApplicationData(data, 0, data.length);
+            flush();
+        } catch (IOException e) {
+            throw lost(e);
+        }
+    }
+
+    /** A TLS alert or record error ends the session; the client's own exceptions pass. */
+    private IOException lost(IOException e) {
+        if (e instanceof S7CommPlusException) {
+            return e;
+        }
+        transport.close();
+        return new S7CommPlusException.ConnectionLostException("TLS session failed: " + e.getMessage(), e);
+    }
+
+    @Override
+    public boolean waitReadable(int millis) throws IOException {
+        return protocol.getAvailableInputBytes() > 0 || transport.waitReadable(millis);
+    }
+
+    @Override
+    public boolean fill() throws IOException {
+        if (protocol.getAvailableInputBytes() > 0) {
+            return true;
+        }
+        if (protocol.isClosed()) {
+            throw new S7CommPlusException.ConnectionLostException("TLS session closed by peer");
+        }
+        byte[] records = transport.receive();
+        try {
+            protocol.offerInput(records);
+            flush();
+        } catch (IOException e) {
+            throw lost(e);
+        }
+        return protocol.getAvailableInputBytes() > 0;
     }
 
     @Override
@@ -189,11 +234,7 @@ final class BcTlsLink implements SecureLink {
                 protocol.readInput(data, 0, available);
                 return data;
             }
-            if (protocol.isClosed()) {
-                throw new S7CommPlusException("TLS session closed by peer");
-            }
-            protocol.offerInput(transport.receive());
-            flush();
+            fill();
         }
     }
 

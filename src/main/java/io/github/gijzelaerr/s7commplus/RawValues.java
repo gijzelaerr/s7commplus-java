@@ -40,7 +40,17 @@ public final class RawValues {
         return new Decoded(bytes, in.offset() - offset);
     }
 
+    /** Deepest struct nesting decoded; a PLC cannot make the client run out of stack. */
+    private static final int MAX_DEPTH = 64;
+
     static byte[] decode(ByteReader in) throws DecodeException {
+        return decode(in, 0);
+    }
+
+    private static byte[] decode(ByteReader in, int depth) throws DecodeException {
+        if (depth > MAX_DEPTH) {
+            throw DecodeException.invalid("Structs nested deeper than " + MAX_DEPTH);
+        }
         int flags = in.u8();
         int datatype = in.u8();
         int kind = flags & 0x70;
@@ -109,7 +119,7 @@ public final class RawValues {
                 }
                 long key = in.vlqU32();
                 while (key > 0) {
-                    out.bytes(decode(in));
+                    out.bytes(decode(in, depth + 1));
                     key = in.vlqU32();
                 }
                 return out.toByteArray();

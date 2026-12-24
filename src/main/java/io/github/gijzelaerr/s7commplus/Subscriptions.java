@@ -463,6 +463,17 @@ public final class Subscriptions {
             return state(id).queue.pollFirst();
         }
 
+        /** A queued notification of any subscription, or null. */
+        Notification popAny() {
+            for (State state : states.values()) {
+                Notification notification = state.queue.pollFirst();
+                if (notification != null) {
+                    return notification;
+                }
+            }
+            return null;
+        }
+
         Diagnostics diagnostics(long id) {
             State state = state(id);
             return new Diagnostics(id, state.queue.size(), state.dropped, state.missed);

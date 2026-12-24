@@ -13,6 +13,15 @@ interface Link extends AutoCloseable {
 
     boolean connected();
 
+    /** Waits up to {@code millis} for bytes from the PLC; {@link #receive} gives them. */
+    boolean waitReadable(int millis) throws IOException;
+
+    /**
+     * Reads one TPDU that has started to arrive, and returns whether {@link #receive} has bytes to
+     * give without waiting: an empty TPDU or a TLS record without application data gives none.
+     */
+    boolean fill() throws IOException;
+
     @Override
     void close();
 }

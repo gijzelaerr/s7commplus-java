@@ -124,7 +124,10 @@ public class S7CommPlusException extends IOException {
         }
     }
 
-    /** The reply did not arrive in time; the session is closed. */
+    /**
+     * Something did not arrive in time. A connect, or a request whose reply did not come, closes
+     * the session; a wait for a notification leaves it open.
+     */
     public static class TimeoutException extends S7CommPlusException {
         private static final long serialVersionUID = 1L;
 
