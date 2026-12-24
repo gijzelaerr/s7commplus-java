@@ -63,3 +63,14 @@ in s7commplus until each is fixed.
 - `Vlq`, `PValue`, `ObjectTree`, `TypeInfo`, `Notification`, `AlarmNotification`, ...: wire
   codecs over the bounded `ByteReader`, which never reads past its end
 - `sessionkey`: the V1 SessionKey handshake, ported from s7commplus (HarpoS7-derived)
+
+## Stress test
+
+`integration/stress.py` puts the client behind a proxy that delays, drops, repeats and damages the replies of the
+s7commplus emulator, and checks that it never hangs, crashes or returns data of the wrong size, and that it recovers
+(CI runs it once a week, not on pull requests). `--session` is `plain`, `sessionkey` or `tls`:
+
+```console
+mvn -B -q test-compile dependency:copy-dependencies -DoutputDirectory=target/lib
+python integration/stress.py --session tls -- java -cp 'target/classes:target/test-classes:target/lib/*' io.github.gijzelaerr.s7commplus.StressClient
+```

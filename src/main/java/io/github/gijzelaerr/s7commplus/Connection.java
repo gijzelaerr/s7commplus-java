@@ -1080,10 +1080,12 @@ public final class Connection implements AutoCloseable {
                     if (!link.waitReadable(millis)) {
                         return null;
                     }
+                    link.setTimeout(requestTimeout);
                     if (!link.fill()) {
                         continue;
                     }
                 }
+                link.setTimeout(requestTimeout);
                 data = readMessage(true);
             } catch (IOException | RuntimeException e) {
                 closeLink();
