@@ -4,8 +4,8 @@ All operations live on `io.github.gijzelaerr.s7commplus.Client`. A client holds 
 close it (or use try-with-resources) when you are done. Methods throw `IOException`, usually an
 `S7CommPlusException` subclass, when the connection or the PLC fails.
 
-> Test only against an isolated, non-safety-critical controller. This library has not been run
-> against a real PLC yet.
+> Test only against an isolated, non-safety-critical controller. On real PLCs it
+> has been tested with reads only.
 
 ## Connecting
 
