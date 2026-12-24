@@ -43,6 +43,8 @@ TlsOptions tls = new TlsOptions().caCertificates(Path.of("plc-ca.pem"));
 client.connect("192.168.1.10", 102, new Connection.Options().tls(tls));
 ```
 
+The certificate must chain to that CA and name the host or IP address given to `connect`.
+
 Without a CA or a pinned fingerprint the PLC's certificate is not verified, as in s7commplus
 (PLCs present self-signed certificates). Pin it instead with
 `new TlsOptions().pinnedFingerprint(hex)`; `client.peerCertificateFingerprint()` returns the
@@ -152,6 +154,9 @@ byte[] speed = n.values().get(1L); // values are keyed by item position, from 1
 client.deleteSubscription(id);
 ```
 
+When nothing comes in time it throws `S7CommPlusException.TimeoutException` and the session stays
+open. Other threads can use the connection during the wait.
+
 `addSubscriptionCallback(id, consumer)` delivers notifications to a callback instead.
 `createSubscriptions(items)` spreads many items over several subscriptions.
 
@@ -175,7 +180,8 @@ client.setPlcOperatingState(PlcInfo.STOP, 5000);          // and PlcInfo.RUN
 
 ## Reconnecting
 
-`reconnect()` opens a new session with the parameters and password of the last `connect`, and
+`reconnect()` opens a new session with the parameters and password of the last `connect` (or
+`authenticate`), and
 `resubscribe()` recreates the subscriptions the old session lost. With `autoReconnect(true)` a
 read that finds the connection lost reconnects and runs once more. Writes are never retried.
 

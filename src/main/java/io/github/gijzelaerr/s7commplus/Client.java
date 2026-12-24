@@ -92,9 +92,38 @@ public class Client implements AutoCloseable {
      * key of that family is tried on a fresh session until the PLC accepts one.
      */
     public void connect(String host, int port, Connection.Options options) throws IOException {
+        // Options.password is that of a V1 SessionKey session; over TLS it is not used.
+        establish(new ConnectParams(host, port, options, options.tls == null ? options.password : null, null));
+    }
+
+    private void establish(ConnectParams p) throws IOException {
         close();
-        params = new ConnectParams(host, port, options, null, null);
-        openSession(host, port, options);
+        params = p;
+        open(p);
+    }
+
+    /** Opens a session and legitimates it; when that fails no session stays open. */
+    private void open(ConnectParams p) throws IOException {
+        boolean withPassword = p.password() != null && !p.password().isEmpty();
+        if (p.options().tls == null) {
+            String previous = p.options().password;
+            p.options().password(withPassword ? p.password() : "");
+            try {
+                openSession(p.host(), p.port(), p.options());
+            } finally {
+                p.options().password(previous);
+            }
+            return;
+        }
+        openSession(p.host(), p.port(), p.options());
+        if (withPassword) {
+            try {
+                connection.authenticate(p.password(), p.username() == null ? "" : p.username());
+            } catch (IOException | RuntimeException e) {
+                dropSession();
+                throw e;
+            }
+        }
     }
 
     private void openSession(String host, int port, Connection.Options options) throws IOException {
@@ -136,30 +165,26 @@ public class Client implements AutoCloseable {
     public void connect(String host, int port, Connection.Options options, String password, String username)
             throws IOException {
         boolean withPassword = password != null && !password.isEmpty();
-        if (options.tls == null) {
-            if (withPassword && username != null && !username.isEmpty()) {
-                throw new S7CommPlusException("A user name login requires TLS");
-            }
-            String previous = options.password;
-            options.password(withPassword ? password : "");
-            try {
-                connect(host, port, options);
-            } finally {
-                options.password(previous);
-            }
-            params = new ConnectParams(host, port, options, password, username);
-            return;
+        if (options.tls == null && withPassword && username != null && !username.isEmpty()) {
+            throw new S7CommPlusException("A user name login requires TLS");
         }
-        connect(host, port, options);
-        params = new ConnectParams(host, port, options, password, username);
-        if (withPassword) {
-            authenticate(password, username == null ? "" : username);
-        }
+        establish(new ConnectParams(host, port, options, password, username));
     }
 
-    /** Legitimates the TLS session with a password (and a user name for user management). */
+    /**
+     * Legitimates the TLS session with a password (and a user name for user management). Once the
+     * PLC accepts them, {@link #reconnect} uses them too.
+     */
     public void authenticate(String password, String username) throws IOException {
-        require().authenticate(password, username);
+        Connection c = require();
+        Long before = c.protectionLevel();
+        c.authenticate(password, username);
+        Long after = c.protectionLevel();
+        // The level only drops when the PLC accepted a legitimation.
+        ConnectParams p = params;
+        if (p != null && before != null && after != null && after < before) {
+            params = new ConnectParams(p.host(), p.port(), p.options(), password, username);
+        }
     }
 
     /** Whether a session is open and its connection is up. */
@@ -336,21 +361,7 @@ public class Client implements AutoCloseable {
             throw new S7CommPlusException("Not connected");
         }
         dropSession();
-        boolean withPassword = p.password() != null && !p.password().isEmpty();
-        if (p.options().tls == null) {
-            String previous = p.options().password;
-            p.options().password(withPassword ? p.password() : "");
-            try {
-                openSession(p.host(), p.port(), p.options());
-            } finally {
-                p.options().password(previous);
-            }
-        } else {
-            openSession(p.host(), p.port(), p.options());
-            if (withPassword) {
-                connection.authenticate(p.password(), p.username() == null ? "" : p.username());
-            }
-        }
+        open(p);
         generation++;
     }
 
@@ -1373,21 +1384,19 @@ public class Client implements AutoCloseable {
      * Waits up to {@code timeoutMillis} for a notification of {@code subscriptionId} (any
      * subscription when null), replenishing credits on the way.
      *
-     * @throws java.net.SocketTimeoutException when none arrives in time
+     * @throws S7CommPlusException.TimeoutException when none arrives in time
      */
     public Subscriptions.Notification receiveSubscriptionNotification(Long subscriptionId, int timeoutMillis) throws IOException {
         Connection c = require();
-        if (subscriptionId != null) {
-            Subscriptions.Notification queued = subscriptions.pop(subscriptionId);
-            if (queued != null) {
-                return queued;
-            }
+        Subscriptions.Notification waiting = subscriptionId == null ? subscriptions.popAny() : subscriptions.pop(subscriptionId);
+        if (waiting != null) {
+            return waiting;
         }
         long deadline = System.nanoTime() + timeoutMillis * 1_000_000L;
         while (true) {
             long remaining = (deadline - System.nanoTime()) / 1_000_000L;
             if (remaining <= 0) {
-                throw new java.net.SocketTimeoutException("No subscription notification within " + timeoutMillis + " ms");
+                throw new S7CommPlusException.TimeoutException("No subscription notification within " + timeoutMillis + " ms");
             }
             byte[] frame = c.receiveNotification((int) remaining);
             long frameSubscription = Subscriptions.subscriptionId(frame);
@@ -1511,7 +1520,7 @@ public class Client implements AutoCloseable {
      * arrive first to their subscriptions.
      *
      * @param languageIds the languages whose texts to keep, or null for all
-     * @throws java.net.SocketTimeoutException when none arrives in time
+     * @throws S7CommPlusException.TimeoutException when none arrives in time
      */
     public Alarms.Notification receiveAlarmNotification(Collection<Long> languageIds, int timeoutMillis) throws IOException {
         Connection c = require();
@@ -1521,7 +1530,7 @@ public class Client implements AutoCloseable {
             if (frame == null) {
                 long remaining = (deadline - System.nanoTime()) / 1_000_000L;
                 if (remaining <= 0) {
-                    throw new java.net.SocketTimeoutException("No alarm notification within " + timeoutMillis + " ms");
+                    throw new S7CommPlusException.TimeoutException("No alarm notification within " + timeoutMillis + " ms");
                 }
                 frame = c.receiveNotification((int) remaining);
             }

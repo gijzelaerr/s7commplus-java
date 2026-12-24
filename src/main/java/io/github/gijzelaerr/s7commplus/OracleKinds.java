@@ -251,6 +251,16 @@ final class OracleKinds {
             public void setTimeout(int millis) {}
 
             @Override
+            public boolean waitReadable(int millis) {
+                return true;
+            }
+
+            @Override
+            public boolean fill() {
+                return true;
+            }
+
+            @Override
             public boolean connected() {
                 return true;
             }

@@ -3,6 +3,7 @@ package io.github.gijzelaerr.s7commplus;
 import java.io.IOException;
 import java.io.InputStream;
 import java.lang.reflect.Method;
+import java.net.InetAddress;
 import java.nio.ByteBuffer;
 import java.nio.file.Files;
 import java.security.GeneralSecurityException;
@@ -71,7 +72,7 @@ final class TlsLink implements SecureLink {
 
     static SecureLink start(IsoTcpTransport transport, TlsOptions options, String host, int port) throws IOException {
         if (useBouncyCastle(options)) {
-            return BcTlsLink.start(transport, options);
+            return BcTlsLink.start(transport, options, host);
         }
         SSLEngine engine;
         try {
@@ -112,7 +113,7 @@ final class TlsLink implements SecureLink {
         engine.setSSLParameters(parameters);
         TlsLink link = new TlsLink(transport, engine);
         link.handshake();
-        link.established(options);
+        link.established(options, host);
         return link;
     }
 
@@ -190,6 +191,43 @@ final class TlsLink implements SecureLink {
             LOG.warning("TLS without a CA or a pinned fingerprint: the PLC certificate is not verified");
         }
         return new AcceptingTrustManager();
+    }
+
+    /**
+     * Raises unless the certificate names the host connected to, when a CA file is set: as Python's
+     * {@code ssl} checks it, by the subject alternative names only.
+     */
+    static void checkHost(TlsOptions options, X509Certificate certificate, String host) throws S7CommPlusException {
+        if (options.caCertificates == null) {
+            return;
+        }
+        try {
+            Collection<List<?>> names = certificate.getSubjectAlternativeNames();
+            boolean address = host.indexOf(':') >= 0 || host.matches("\\d{1,3}(\\.\\d{1,3}){3}");
+            for (List<?> name : names == null ? List.<List<?>>of() : names) {
+                int type = (Integer) name.get(0);
+                if (address ? type == SAN_IP && InetAddress.getByName((String) name.get(1)).equals(InetAddress.getByName(host))
+                        : type == SAN_DNS && dnsMatches((String) name.get(1), host)) {
+                    return;
+                }
+            }
+        } catch (CertificateException | java.net.UnknownHostException e) {
+            throw new S7CommPlusException("PLC TLS certificate rejected: " + e.getMessage(), e);
+        }
+        throw new S7CommPlusException("PLC TLS certificate rejected: the certificate is not for " + host);
+    }
+
+    private static final int SAN_DNS = 2;
+    private static final int SAN_IP = 7;
+
+    /** Whether a certificate's DNS name, whose first label may be {@code *}, names {@code host}. */
+    static boolean dnsMatches(String pattern, String host) {
+        String name = host.endsWith(".") ? host.substring(0, host.length() - 1) : host;
+        if (pattern.startsWith("*.")) {
+            int dot = name.indexOf('.');
+            return dot > 0 && pattern.indexOf('.', 2) > 0 && pattern.substring(1).equalsIgnoreCase(name.substring(dot));
+        }
+        return pattern.equalsIgnoreCase(name);
     }
 
     /** Raises unless the peer certificate matches the pin, when one is set. */
@@ -296,7 +334,7 @@ final class TlsLink implements SecureLink {
                 return true;
             }
             case CLOSED:
-                throw new S7CommPlusException("TLS session closed by the PLC");
+                throw new S7CommPlusException.ConnectionLostException("TLS session closed by the PLC");
             default:
                 return true;
         }
@@ -335,12 +373,13 @@ final class TlsLink implements SecureLink {
         }
     }
 
-    private void established(TlsOptions options) throws IOException {
+    private void established(TlsOptions options, String host) throws IOException {
         SSLSession session = engine.getSession();
         try {
             Certificate[] peer = session.getPeerCertificates();
             if (peer.length > 0) {
                 peerFingerprint = Crypto.sha256(peer[0].getEncoded());
+                checkHost(options, (X509Certificate) peer[0], host);
             }
         } catch (javax.net.ssl.SSLPeerUnverifiedException | java.security.cert.CertificateEncodingException e) {
             peerFingerprint = null;
@@ -397,7 +436,7 @@ final class TlsLink implements SecureLink {
             ByteBuffer out = ByteBuffer.allocate(engine.getSession().getPacketBufferSize());
             SSLEngineResult result = engine.wrap(in, out);
             if (result.getStatus() == SSLEngineResult.Status.CLOSED) {
-                throw new S7CommPlusException("TLS session closed");
+                throw new S7CommPlusException.ConnectionLostException("TLS session closed");
             }
             out.flip();
             if (out.hasRemaining()) {
@@ -408,21 +447,44 @@ final class TlsLink implements SecureLink {
 
     @Override
     public byte[] receive() throws IOException {
-        while (!appIn.hasRemaining()) {
-            if (!netIn.hasRemaining() || !unwrap()) {
-                readNet();
-                continue;
-            }
-            if (engine.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NEED_TASK) {
-                runTasks();
-            }
-            if (engine.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NEED_WRAP) {
-                flush();
-            }
+        while (!pump()) {
+            readNet();
         }
         byte[] data = new byte[appIn.remaining()];
         appIn.get(data);
         return data;
+    }
+
+    /** Decrypts what has been received; returns whether there is application data. */
+    private boolean pump() throws IOException {
+        try {
+            while (!appIn.hasRemaining() && netIn.hasRemaining() && unwrap()) {
+                if (engine.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NEED_TASK) {
+                    runTasks();
+                }
+                if (engine.getHandshakeStatus() == SSLEngineResult.HandshakeStatus.NEED_WRAP) {
+                    flush();
+                }
+            }
+        } catch (SSLException e) {
+            transport.close();
+            throw new S7CommPlusException.ConnectionLostException("TLS session failed: " + e.getMessage(), e);
+        }
+        return appIn.hasRemaining();
+    }
+
+    @Override
+    public boolean waitReadable(int millis) throws IOException {
+        return pump() || transport.waitReadable(millis);
+    }
+
+    @Override
+    public boolean fill() throws IOException {
+        if (pump()) {
+            return true;
+        }
+        readNet();
+        return pump();
     }
 
     @Override

@@ -34,6 +34,8 @@ public final class Connection implements AutoCloseable {
     private static final Logger LOG = Logger.getLogger(Connection.class.getName());
     static final int MAX_STALE_RESPONSES = 16;
     static final int MAX_QUEUED_NOTIFICATIONS = 1024;
+    /** How long a wait for a notification holds the lock at a time. */
+    private static final int NOTIFICATION_SLICE_MILLIS = 20;
 
     private final String host;
     private final int port;
@@ -853,18 +855,21 @@ public final class Connection implements AutoCloseable {
                 body = ByteWriter.concat(id, payload);
             }
         }
-        link.send(requestFrame(ByteWriter.concat(header, body)));
-        if (Boolean.TRUE.equals(reads)) {
-            integrityIdRead = (integrityIdRead + 1) & 0xffffffffL;
-        } else if (Boolean.FALSE.equals(reads)) {
-            integrityIdWrite = (integrityIdWrite + 1) & 0xffffffffL;
-        }
-        int timeout = function == Protocol.Function.EXPLORE ? exploreTimeout : requestTimeout;
-        link.setTimeout(timeout);
         try {
-            return receiveReply(function, seq);
-        } finally {
+            link.send(requestFrame(ByteWriter.concat(header, body)));
+            if (Boolean.TRUE.equals(reads)) {
+                integrityIdRead = (integrityIdRead + 1) & 0xffffffffL;
+            } else if (Boolean.FALSE.equals(reads)) {
+                integrityIdWrite = (integrityIdWrite + 1) & 0xffffffffL;
+            }
+            link.setTimeout(function == Protocol.Function.EXPLORE ? exploreTimeout : requestTimeout);
+            byte[] reply = receiveReply(function, seq);
             link.setTimeout(requestTimeout);
+            return reply;
+        } catch (IOException | RuntimeException e) {
+            // Where the next reply starts in the stream, or whether one still comes, is unknown.
+            closeLink();
+            throw e;
         }
     }
 
@@ -944,12 +949,18 @@ public final class Connection implements AutoCloseable {
      * can no longer be trusted.
      */
     private byte[] readMessage() throws IOException {
+        return readMessage(false);
+    }
+
+    /** As {@link #readMessage()}; with {@code unsolicited}, null when only SystemEvents had arrived. */
+    private byte[] readMessage(boolean unsolicited) throws IOException {
         if (sessionKey == null) {
-            return applicationData(reader.read(null));
+            FrameReader.Message message = unsolicited ? reader.readUnsolicited(null) : reader.read(null);
+            return message == null ? null : applicationData(message);
         }
         FragmentHmac verifier = new FragmentHmac(sessionKey);
         try {
-            return reader.read((version, fragment) -> {
+            FrameReader.FragmentCheck check = (version, fragment) -> {
                 if (version != Protocol.V3) {
                     throw new S7CommPlusException.IntegrityException(
                             "Authenticated response used unauthenticated frame version V" + version + "; reconnect");
@@ -959,7 +970,9 @@ public final class Connection implements AutoCloseable {
                 } catch (FragmentHmac.IntegrityFailure e) {
                     throw new S7CommPlusException.IntegrityException("S7CommPlus response integrity check failed: " + e.getMessage());
                 }
-            }).data();
+            };
+            FrameReader.Message message = unsolicited ? reader.readUnsolicited(check) : reader.read(check);
+            return message == null ? null : message.data();
         } catch (S7CommPlusException.IntegrityException e) {
             closeLink();
             throw e;
@@ -1020,27 +1033,63 @@ public final class Connection implements AutoCloseable {
     }
 
     /**
-     * The next notification: a queued one, else the next frame within {@code timeoutMillis}.
+     * The next notification: a queued one, else the next that arrives within {@code timeoutMillis}
+     * (0: only one that has arrived). A {@link S7CommPlusException.TimeoutException} leaves the
+     * session open. Other threads can send requests, and close the connection, during the wait.
      *
      * @return the notification from its opcode on
      */
     public synchronized byte[] receiveNotification(int timeoutMillis) throws IOException {
-        if (link == null) {
-            throw new S7CommPlusException("Not connected");
+        if (timeoutMillis < 0) {
+            throw new IllegalArgumentException("the timeout must be 0 or more");
         }
+        long deadline = System.nanoTime() + timeoutMillis * 1_000_000L;
+        while (true) {
+            long remaining = (deadline - System.nanoTime()) / 1_000_000L;
+            byte[] data = nextArrived((int) Math.max(0, Math.min(remaining, NOTIFICATION_SLICE_MILLIS)));
+            if (data != null) {
+                return data;
+            }
+            if (remaining <= 0) {
+                throw new S7CommPlusException.TimeoutException("No notification within " + timeoutMillis + " ms");
+            }
+            try {
+                wait(1); // gives up the lock, to a request or close() that waits for it
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                throw new java.io.InterruptedIOException("Interrupted while waiting for a notification");
+            }
+        }
+    }
+
+    /** A notification that is queued or starts to arrive within {@code millis}, or null. */
+    private byte[] nextArrived(int millis) throws IOException {
         while (true) {
             byte[] data = notifications.pollFirst();
-            if (data == null) {
-                link.setTimeout(timeoutMillis);
-                try {
-                    data = readMessage();
-                } finally {
-                    if (link != null) {
-                        link.setTimeout(requestTimeout);
+            if (data != null) {
+                return data;
+            }
+            if (renewalFailure != null) {
+                throw renewalFailure;
+            }
+            if (!ready || link == null) {
+                throw new S7CommPlusException.ConnectionLostException("Not connected");
+            }
+            try {
+                if (reader.drained()) {
+                    if (!link.waitReadable(millis)) {
+                        return null;
+                    }
+                    if (!link.fill()) {
+                        continue;
                     }
                 }
+                data = readMessage(true);
+            } catch (IOException | RuntimeException e) {
+                closeLink();
+                throw e;
             }
-            if (data.length > 0 && (data[0] & 0xff) == Protocol.OPCODE_NOTIFICATION) {
+            if (data != null && data.length > 0 && (data[0] & 0xff) == Protocol.OPCODE_NOTIFICATION) {
                 return data;
             }
             LOG.log(Level.FINE, "Ignoring a frame that is not a notification");

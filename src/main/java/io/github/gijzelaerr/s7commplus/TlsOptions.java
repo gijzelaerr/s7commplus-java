@@ -14,7 +14,10 @@ public final class TlsOptions {
     byte[] pinnedFingerprint;
     Boolean bouncyCastle;
 
-    /** PEM file of the CA certificates the PLC's certificate must chain to. */
+    /**
+     * PEM file of the CA certificates the PLC's certificate must chain to. The certificate must
+     * also name the host or IP address given to {@code connect}; pin a certificate that does not.
+     */
     public TlsOptions caCertificates(Path pem) {
         caCertificates = pem;
         return this;

@@ -3,6 +3,7 @@ package io.github.gijzelaerr.s7commplus;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
@@ -18,9 +19,14 @@ import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Objects;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.ExecutionException;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.Assumptions;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.EnumSource;
+import org.junit.jupiter.params.provider.ValueSource;
 
 /**
  * The client against the Python s7commplus emulator ({@code integration/emulator.py}). Runs with
@@ -88,6 +94,13 @@ class EmulatorTest {
         }
 
         Client connect(String password, String username, Boolean bouncyCastle) throws IOException {
+            Client client = new Client();
+            client.connect("127.0.0.1", port, options(bouncyCastle), password, username);
+            return client;
+        }
+
+        /** The connect options for this emulator, which verify its certificate on TLS. */
+        Connection.Options options(Boolean bouncyCastle) {
             Connection.Options options = new Connection.Options().timeout(5000).sessionKeyKey2ForTesting(KEY2);
             if (certificate != null) {
                 TlsOptions tls = new TlsOptions().caCertificates(certificate);
@@ -96,9 +109,7 @@ class EmulatorTest {
                 }
                 options.tls(tls);
             }
-            Client client = new Client();
-            client.connect("127.0.0.1", port, options, password, username);
-            return client;
+            return options;
         }
 
         /** Runs one of emulator.py's stdin commands (it changes the program as a download would). */
@@ -888,5 +899,208 @@ class EmulatorTest {
             assertEquals(Protocol.V2, client.connection().qualifierVersion());
             readAndWrite(client);
         }
+    }
+
+    /** A plain, a SessionKey and a TLS session, the last on the JDK's TLS and on BouncyCastle's. */
+    enum Kind {
+        PLAIN(null), SESSION_KEY(null, "--sessionkey", "00:0448ACCBD5A0BFD2"), TLS(false, "--version", "2", "--tls"),
+        TLS_BOUNCY_CASTLE(true, "--version", "2", "--tls");
+
+        final Boolean bouncyCastle;
+        private final List<String> arguments;
+
+        Kind(Boolean bouncyCastle, String... arguments) {
+            this.bouncyCastle = bouncyCastle;
+            this.arguments = List.of(arguments);
+        }
+
+        Emulator emulator() throws IOException {
+            List<String> all = new ArrayList<>(arguments);
+            all.add("--browse");
+            return new Emulator(all.toArray(new String[0]));
+        }
+    }
+
+    private static long subscribeToCount(Client client) throws IOException {
+        long id = client.createSubscription(List.of(Subscriptions.Item.of(client.resolveTag("DB6.count"))), 50, 3, 2, 20);
+        client.receiveSubscriptionNotification(id, 5000);
+        return id;
+    }
+
+    @ParameterizedTest
+    @EnumSource(Kind.class)
+    void anIdleNotificationWaitKeepsTheSession(Kind kind) throws Exception {
+        try (Emulator emulator = kind.emulator(); Client client = emulator.connect(null, "", kind.bouncyCastle)) {
+            long id = subscribeToCount(client);
+            for (byte i = 1; i <= 2; i++) {
+                assertThrows(S7CommPlusException.TimeoutException.class, () -> client.receiveSubscriptionNotification(id, 200));
+                assertTrue(client.connected());
+                client.writeTag("DB6.count", new byte[] {0, i});
+                assertArrayEquals(new byte[] {0, i}, client.receiveSubscriptionNotification(id, 5000).values().get(1L));
+            }
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Kind.class)
+    void requestsRunDuringANotificationWait(Kind kind) throws Exception {
+        try (Emulator emulator = kind.emulator(); Client client = emulator.connect(null, "", kind.bouncyCastle)) {
+            Connection connection = client.connection();
+            long id = subscribeToCount(client);
+            CompletableFuture<byte[]> waiting = waitForNotification(connection);
+            for (int i = 0; i < 20; i++) {
+                assertArrayEquals(range(2, 6), client.dbRead(1, 2, 4));
+            }
+            assertFalse(waiting.isDone());
+            client.writeTag("DB6.count", new byte[] {0, 9});
+            assertEquals(id, Subscriptions.subscriptionId(waiting.get(10, TimeUnit.SECONDS)));
+
+            CompletableFuture<byte[]> closed = waitForNotification(connection);
+            Thread.sleep(100);
+            connection.close();
+            ExecutionException e = assertThrows(ExecutionException.class, () -> closed.get(10, TimeUnit.SECONDS));
+            assertInstanceOf(S7CommPlusException.ConnectionLostException.class, e.getCause());
+        }
+    }
+
+    private static CompletableFuture<byte[]> waitForNotification(Connection connection) {
+        CompletableFuture<byte[]> result = new CompletableFuture<>();
+        Thread thread = new Thread(() -> {
+            try {
+                result.complete(connection.receiveNotification(30_000));
+            } catch (IOException | RuntimeException e) {
+                result.completeExceptionally(e);
+            }
+        });
+        thread.setDaemon(true);
+        thread.start();
+        return result;
+    }
+
+    @Test
+    void anyQueuedNotificationIsReturnedWithoutAnId() throws Exception {
+        try (Emulator emulator = Kind.PLAIN.emulator(); Client client = emulator.connect()) {
+            long first = client.subscribeTags(List.of("DB6.count"));
+            long second = client.subscribeTags(List.of("DB6.total"));
+            // waiting for the second queues what comes for the first
+            client.receiveSubscriptionNotification(second, 5000);
+            assertEquals(first, client.receiveSubscriptionNotification(null, 5000).subscriptionId());
+        }
+    }
+
+    @Test
+    void aSystemEventDuringANotificationWaitIsSkipped() throws Exception {
+        try (Emulator emulator = new Emulator(); Relay relay = new Relay(emulator.port); Client client = new Client()) {
+            client.connect("127.0.0.1", relay.port(), emulator.options(null));
+            relay.inject(ByteWriter.concat(new byte[] {0x72, (byte) 0xfe, 0, 16}, new byte[16]));
+            assertThrows(S7CommPlusException.TimeoutException.class, () -> client.connection().receiveNotification(300));
+            assertArrayEquals(range(2, 6), client.dbRead(1, 2, 4));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(value = Kind.class, names = {"PLAIN", "TLS", "TLS_BOUNCY_CASTLE"})
+    void aStreamOutOfStepClosesTheSession(Kind kind) throws Exception {
+        try (Emulator emulator = kind.emulator(); Relay relay = new Relay(emulator.port); Client client = new Client()) {
+            client.connect("127.0.0.1", relay.port(), emulator.options(kind.bouncyCastle));
+            // no S7CommPlus frame header; no TLS record either
+            relay.injectBeforeReply(new byte[] {0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55, 0x55});
+            S7CommPlusException e = assertThrows(S7CommPlusException.class, () -> client.dbRead(1, 2, 4));
+            assertEquals(kind != Kind.PLAIN, e instanceof S7CommPlusException.ConnectionLostException, e.toString());
+            assertFalse(client.connected());
+            client.autoReconnect(true);
+            assertArrayEquals(range(2, 6), client.dbRead(1, 2, 4));
+        }
+    }
+
+    @Test
+    void datablockNumbersOutOfRangeAreRefused() throws Exception {
+        try (Emulator emulator = new Emulator(); Client client = emulator.connect()) {
+            for (int db : new int[] {-1, 0, 65536, 65536 + 7}) {
+                assertThrows(IllegalArgumentException.class, () -> client.dbWrite(db, 0, new byte[] {1}));
+                assertThrows(IllegalArgumentException.class, () -> client.dbRead(db, 0, 1));
+            }
+            assertArrayEquals(new byte[4], client.dbRead(7, 0, 4));
+        }
+    }
+
+    @Test
+    void reconnectSendsThePasswordOfTheOptions() throws Exception {
+        try (Emulator emulator = new Emulator("--sessionkey", "01:BD426B091F08731A"); Relay relay = new Relay(emulator.port);
+                Client client = new Client()) {
+            Connection.Options options = emulator.options(null).password("secret");
+            client.connect("127.0.0.1", relay.port(), options);
+            client.reconnect();
+            long reconnect = relay.sent().get(1);
+            client.connect("127.0.0.1", relay.port(), options.password(""));
+            long without = relay.sent().get(2);
+            assertTrue(reconnect > without + 100, "reconnect sent " + reconnect + " bytes, a connect without password " + without);
+        }
+    }
+
+    @Test
+    void reconnectUsesTheCredentialsThePlcAccepted() throws Exception {
+        try (Emulator emulator = new Emulator("--version", "2", "--tls", "--device", LEGACY_DEVICE, "--protection-level", "3",
+                "--password", "secret"); Client client = emulator.connect()) {
+            assertThrows(S7CommPlusException.AuthenticationException.class, () -> client.authenticate("wrong", ""));
+            client.reconnect();
+            assertEquals(3L, client.protectionLevel());
+            client.authenticate("secret", "");
+            client.reconnect();
+            assertEquals(0L, client.protectionLevel());
+        }
+    }
+
+    @Test
+    void aRefusedPasswordLeavesNoSessionOpen() throws Exception {
+        try (Emulator emulator = new Emulator("--version", "2", "--tls", "--device", LEGACY_DEVICE, "--protection-level", "3",
+                "--password", "secret"); Client client = new Client()) {
+            assertThrows(S7CommPlusException.AuthenticationException.class,
+                    () -> client.connect("127.0.0.1", emulator.port, emulator.options(null), "wrong", ""));
+            assertFalse(client.connected());
+            assertThrows(S7CommPlusException.AuthenticationException.class, client::reconnect);
+            assertFalse(client.connected());
+        }
+    }
+
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void tlsWithACaChecksTheHostName(boolean bouncyCastle) throws Exception {
+        try (Emulator emulator = new Emulator("--version", "2", "--tls"); Client client = new Client()) {
+            // the emulator's certificate names 127.0.0.1 only
+            S7CommPlusException e = assertThrows(S7CommPlusException.class,
+                    () -> client.connect("localhost", emulator.port, emulator.options(bouncyCastle)));
+            assertTrue(e.getMessage().contains("not for localhost"), e.getMessage());
+            client.connect("127.0.0.1", emulator.port, emulator.options(bouncyCastle));
+            String pin = ByteWriter.hex(client.peerCertificateFingerprint());
+            client.connect("localhost", emulator.port, new Connection.Options()
+                    .tls(new TlsOptions().bouncyCastle(bouncyCastle).pinnedFingerprint(pin)));
+            assertTrue(client.connected());
+        }
+    }
+
+    @Test
+    void certificateNamesMatchAsPythonsSslDoes() {
+        assertTrue(TlsLink.dnsMatches("plc1.example.com", "PLC1.example.com."));
+        assertTrue(TlsLink.dnsMatches("*.example.com", "plc1.example.com"));
+        assertFalse(TlsLink.dnsMatches("*.example.com", "a.plc1.example.com"));
+        assertFalse(TlsLink.dnsMatches("*.example.com", "example.com"));
+        assertFalse(TlsLink.dnsMatches("*.com", "example.com"));
+        assertFalse(TlsLink.dnsMatches("plc2.example.com", "plc1.example.com"));
+    }
+
+    @Test
+    void deeplyNestedStructsAreRefused() throws Exception {
+        assertArrayEquals(new byte[] {7}, RawValues.decode(nestedStructs(64), 0).bytes());
+        assertThrows(DecodeException.class, () -> RawValues.decode(nestedStructs(65), 0));
+        assertThrows(DecodeException.class, () -> RawValues.decode(nestedStructs(100_000), 0));
+    }
+
+    private static byte[] nestedStructs(int depth) {
+        ByteWriter out = new ByteWriter();
+        for (int i = 0; i < depth; i++) {
+            out.u8(0).u8(DataType.STRUCT).u32(1).u8(1); // struct id 1, member key 1
+        }
+        return out.u8(0).u8(DataType.USINT).u8(7).bytes(new byte[depth]).toByteArray();
     }
 }

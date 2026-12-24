@@ -59,6 +59,18 @@ final class FrameReader {
 
     /** Reads the next message; {@code check} may verify or transform each fragment's data. */
     Message read(FragmentCheck check) throws IOException {
+        return read(check, false);
+    }
+
+    /**
+     * As {@link #read(FragmentCheck)}, for a client that waits for no reply: null when only
+     * SystemEvents had arrived, so that it does not wait for a message that need not follow.
+     */
+    Message readUnsolicited(FragmentCheck check) throws IOException {
+        return read(check, true);
+    }
+
+    private Message read(FragmentCheck check, boolean unsolicited) throws IOException {
         ByteArrayOutputStream data = new ByteArrayOutputStream();
         int fragments = 0;
         int systemEvents = 0;
@@ -78,6 +90,9 @@ final class FrameReader {
                     throw new S7CommPlusException("Too many S7CommPlus SystemEvents while waiting for a response");
                 }
                 skipTrailer(Protocol.SYSTEM_EVENT);
+                if (unsolicited && version < 0 && drained()) {
+                    return null;
+                }
                 continue;
             }
             if (version < 0) {
