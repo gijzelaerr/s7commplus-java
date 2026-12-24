@@ -31,6 +31,8 @@ public final class IsoTcpTransport implements AutoCloseable {
     private int dstRef;
     private int pduSize = 240;
     private int timeout;
+    /** When, on {@link System#nanoTime()}, the reply being read is late. */
+    private long deadline;
     /** A byte {@link #waitReadable} read ahead, or -1. */
     private int ahead = -1;
 
@@ -146,12 +148,20 @@ public final class IsoTcpTransport implements AutoCloseable {
         }
     }
 
-    /** Sets the read timeout of one frame. */
+    /**
+     * Sets how long a whole reply may take, however many reads and frames it comes in; 0 is no
+     * limit. The time runs from this call, and again from each {@link #send}.
+     */
     public void setTimeout(int millis) throws IOException {
         timeout = millis;
+        restartDeadline();
         if (socket != null) {
             socket.setSoTimeout(millis);
         }
+    }
+
+    private void restartDeadline() {
+        deadline = System.nanoTime() + timeout * 1_000_000L;
     }
 
     /** Waits up to {@code millis} for the peer to send something; a timeout leaves the connection open. */
@@ -202,6 +212,13 @@ public final class IsoTcpTransport implements AutoCloseable {
         while (read < count) {
             int n;
             try {
+                if (timeout != 0) {
+                    long left = (deadline - System.nanoTime() + 999_999L) / 1_000_000L;
+                    if (left <= 0) {
+                        throw new SocketTimeoutException();
+                    }
+                    socket.setSoTimeout((int) left);
+                }
                 n = in.read(buffer, read, count - read);
             } catch (SocketTimeoutException e) {
                 close();
@@ -235,6 +252,7 @@ public final class IsoTcpTransport implements AutoCloseable {
         }
         try {
             writeTpkt(ByteWriter.concat(new byte[] {2, (byte) COTP_DT, (byte) 0x80}, data));
+            restartDeadline();
         } catch (IOException e) {
             close();
             throw e instanceof S7CommPlusException ? e : new S7CommPlusException.ConnectionLostException("Send failed: " + e.getMessage(), e);
