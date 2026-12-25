@@ -6,8 +6,8 @@ import java.util.Arrays;
 /**
  * Checks the HMACs of a V3 reply split over several fragments (s7commplus {@code _fragment_hmac.py}).
  * The first fragment carries the standard HMAC-SHA256 under the session key. Later ones use, fixed
- * for the whole reply, one of: their own HMAC (independent), the state-resume chain of real
- * S7-1500 firmware (the HMAC's inner and outer SHA-256 continued over each fragment), or PLCSIM's
+ * for the whole reply, one of: their own HMAC (independent, accepted from an S7-1200 only),
+ * the state-resume chain of real firmware (the HMAC's inner and outer SHA-256 continued over each fragment), or PLCSIM's
  * feed-forward chain (HMAC over the previous tag and the data).
  */
 public final class FragmentHmac {
@@ -31,12 +31,15 @@ public final class FragmentHmac {
     private long outerCount = 64;
     private byte[] last = new byte[0];
     private Mode mode = Mode.UNKNOWN;
+    private final boolean acceptIndependent;
 
-    public FragmentHmac(byte[] sessionKey) {
+    /** Checks one reply of a PLC of the given key family. */
+    public FragmentHmac(byte[] sessionKey, KeyFamily family) {
         if (sessionKey.length < 24) {
             throw new IllegalArgumentException("A V3 SessionKey must contain at least 24 bytes");
         }
         key = Arrays.copyOf(sessionKey, 24);
+        acceptIndependent = family == KeyFamily.S7_1200;
     }
 
     /** SHA-256 continued from a digest state over data, padded for a total of {@code total} bytes. */
@@ -139,7 +142,7 @@ public final class FragmentHmac {
         byte[] nextOuter = continueSha256(outer, nextInner, nextOuterCount);
         if (mode == Mode.LEGACY) {
             check(received, nextOuter);
-        } else if (MessageDigest.isEqual(received, Bytes.hmacSha256(key, data))) {
+        } else if (acceptIndependent && MessageDigest.isEqual(received, Bytes.hmacSha256(key, data))) {
             mode = Mode.INDEPENDENT;
             last = received;
             return data;
