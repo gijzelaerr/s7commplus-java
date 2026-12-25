@@ -18,6 +18,15 @@ import org.junit.jupiter.api.Test;
  * and payload builders make for DB reads and writes, symbolic reads and subscription groups.
  */
 class RequestPlannerTest {
+    @Test
+    void refusesAValueOfAnotherSizeThanAskedFor() throws IOException {
+        Client.checkSize(new byte[4], 4);
+        Client.checkSize(null, 4); // the PLC could not read it
+        for (int size : new int[] {0, 3, 5}) {
+            assertThrows(S7CommPlusException.class, () -> Client.checkSize(new byte[4], size));
+        }
+    }
+
     private record Range(int db, long start, int size) {}
 
     private static List<Range> ranges(String spec) {
