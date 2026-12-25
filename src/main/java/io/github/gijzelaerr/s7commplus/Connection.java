@@ -2,6 +2,7 @@ package io.github.gijzelaerr.s7commplus;
 
 import java.io.IOException;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Deque;
 import java.util.List;
@@ -833,13 +834,44 @@ public final class Connection implements AutoCloseable {
      * @param integrityTail how many trailing payload bytes the IntegrityId goes before: 4 for most
      *     requests, 5 for EXPLORE
      */
-    public synchronized byte[] sendRequest(int function, byte[] payload, int integrityTail) throws IOException {
+    public byte[] sendRequest(int function, byte[] payload, int integrityTail) throws IOException {
+        return sendRequests(function, List.of(payload), integrityTail, 1).get(0);
+    }
+
+    /**
+     * Sends requests of one function, up to {@code parallel} of them before the first reply, and returns the reply
+     * payloads in order. The PLC answers requests in the order it got them.
+     */
+    synchronized List<byte[]> sendRequests(int function, List<byte[]> payloads, int integrityTail, int parallel)
+            throws IOException {
         if (renewalFailure != null) {
             throw renewalFailure;
         }
         if (!ready || link == null) {
             throw new S7CommPlusException("Not connected");
         }
+        List<byte[]> replies = new ArrayList<>(payloads.size());
+        Deque<Integer> waiting = new ArrayDeque<>();
+        int next = 0;
+        try {
+            while (replies.size() < payloads.size()) {
+                while (next < payloads.size() && waiting.size() < Math.max(1, parallel)) {
+                    waiting.addLast(sendOnly(function, payloads.get(next++), integrityTail));
+                }
+                link.setTimeout(function == Protocol.Function.EXPLORE ? exploreTimeout : requestTimeout);
+                replies.add(receiveReply(function, waiting.removeFirst()));
+            }
+            link.setTimeout(requestTimeout);
+            return replies;
+        } catch (IOException | RuntimeException e) {
+            // Where the next reply starts in the stream, or whether one still comes, is unknown.
+            closeLink();
+            throw e;
+        }
+    }
+
+    /** Sends a request and returns its sequence number. */
+    private int sendOnly(int function, byte[] payload, int integrityTail) throws IOException {
         int seq = nextSequence();
         int flags = sessionKey != null || Protocol.Function.usesFlags34(function) ? 0x34 : 0x36;
         byte[] header = requestHeader(function, seq, sessionId, flags);
@@ -855,22 +887,13 @@ public final class Connection implements AutoCloseable {
                 body = ByteWriter.concat(id, payload);
             }
         }
-        try {
-            link.send(requestFrame(ByteWriter.concat(header, body)));
-            if (Boolean.TRUE.equals(reads)) {
-                integrityIdRead = (integrityIdRead + 1) & 0xffffffffL;
-            } else if (Boolean.FALSE.equals(reads)) {
-                integrityIdWrite = (integrityIdWrite + 1) & 0xffffffffL;
-            }
-            link.setTimeout(function == Protocol.Function.EXPLORE ? exploreTimeout : requestTimeout);
-            byte[] reply = receiveReply(function, seq);
-            link.setTimeout(requestTimeout);
-            return reply;
-        } catch (IOException | RuntimeException e) {
-            // Where the next reply starts in the stream, or whether one still comes, is unknown.
-            closeLink();
-            throw e;
+        link.send(requestFrame(ByteWriter.concat(header, body)));
+        if (Boolean.TRUE.equals(reads)) {
+            integrityIdRead = (integrityIdRead + 1) & 0xffffffffL;
+        } else if (Boolean.FALSE.equals(reads)) {
+            integrityIdWrite = (integrityIdWrite + 1) & 0xffffffffL;
         }
+        return seq;
     }
 
     /** What a message that arrives while the client waits for a reply is. */
