@@ -88,7 +88,8 @@ byte[] markers = client.readArea(Protocol.Ids.NATIVE_THE_M_AREA_RID, 0, 8);
 ```
 
 Multi-item requests are split to fit the PLC's limits: `maxItemsPerRequest` (50) items and
-`maxRequestBytes` (900) bytes per request by default.
+`maxRequestBytes` (900) bytes per request by default. A read has up to `maxParallel` (8) of them on
+their way at once; writes go one at a time.
 
 ## Tags and typed values
 

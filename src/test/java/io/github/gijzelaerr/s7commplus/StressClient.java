@@ -104,7 +104,8 @@ public final class StressClient {
         long slowest = 0;
         boolean recovered = false;
         List<String> unexpected = new ArrayList<>();
-        Client client = new Client();
+        // One item in each request, so that one read has several of them on their way at once.
+        Client client = new Client().maxItemsPerRequest(1);
         while (System.nanoTime() < end) {
             long began = System.nanoTime();
             try {

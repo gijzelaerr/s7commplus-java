@@ -29,6 +29,7 @@ public class Client implements AutoCloseable {
     public static final int MAX_REQUEST_BYTES = 900;
     private int maxItemsPerRequest = MAX_ITEMS_PER_REQUEST;
     private int maxRequestBytes = MAX_REQUEST_BYTES;
+    private int maxParallel = 8;
     private static final java.util.logging.Logger LOG = java.util.logging.Logger.getLogger(Client.class.getName());
 
     private Connection connection;
@@ -217,6 +218,37 @@ public class Client implements AutoCloseable {
     public Client maxRequestBytes(int bytes) {
         maxRequestBytes = bytes;
         return this;
+    }
+
+    /**
+     * How many of the requests a large read is split into may be on their way at once (8 by default). 1 waits for each
+     * reply before the next request, as writes always do.
+     */
+    public Client maxParallel(int requests) {
+        if (requests < 1) {
+            throw new IllegalArgumentException("At least one request must be on its way, got " + requests);
+        }
+        maxParallel = requests;
+        return this;
+    }
+
+    /** How many read requests may be on their way at once. */
+    public int maxParallel() {
+        return maxParallel;
+    }
+
+    /** The values of all chunks, in order. */
+    private <T> List<byte[]> readChunks(Connection c, List<RequestPlanner.Chunk<T>> chunks) throws IOException {
+        List<byte[]> payloads = new ArrayList<>();
+        for (RequestPlanner.Chunk<T> chunk : chunks) {
+            payloads.add(chunk.payload());
+        }
+        List<byte[]> replies = c.sendRequests(Protocol.Function.GET_MULTI_VARIABLES, payloads, 4, maxParallel);
+        List<byte[]> results = new ArrayList<>();
+        for (int i = 0; i < replies.size(); i++) {
+            results.addAll(Replies.readValues(replies.get(i), chunks.get(i).items().size()));
+        }
+        return results;
     }
 
     /** The largest request frame a batch is split to fit. */
@@ -467,19 +499,14 @@ public class Client implements AutoCloseable {
     public List<byte[]> dbReadMulti(List<DbRange> ranges) throws IOException {
         return retrying(() -> {
             Connection c = require();
-            List<byte[]> results = new ArrayList<>();
-            for (RequestPlanner.Chunk<DbRange> chunk : plan(c, ranges, part -> {
+            return readChunks(c, plan(c, ranges, part -> {
                 List<Requests.Address> addresses = new ArrayList<>();
                 for (DbRange range : part) {
                     addresses.add(Requests.rangeAddress(Requests.dbArea(range.db()), Protocol.Ids.DB_VALUE_ACTUAL, range.start(),
                             range.size()));
                 }
                 return Requests.readPayload(addresses, c.qualifierVersion());
-            })) {
-                byte[] reply = c.sendRequest(Protocol.Function.GET_MULTI_VARIABLES, chunk.payload(), 4);
-                results.addAll(Replies.readValues(reply, chunk.items().size()));
-            }
-            return results;
+            }));
         });
     }
 
@@ -782,18 +809,13 @@ public class Client implements AutoCloseable {
     public List<byte[]> readSymbolicMulti(List<SymbolicItem> items) throws IOException {
         return retrying(() -> {
             Connection c = require();
-            List<byte[]> results = new ArrayList<>();
-            for (RequestPlanner.Chunk<SymbolicItem> chunk : plan(c, items, part -> {
+            return readChunks(c, plan(c, items, part -> {
                 List<Requests.Address> addresses = new ArrayList<>();
                 for (SymbolicItem item : part) {
                     addresses.add(Requests.symbolicAddress(item.accessArea(), item.lids(), item.symbolCrc()));
                 }
                 return Requests.readPayload(addresses, c.qualifierVersion());
-            })) {
-                byte[] reply = c.sendRequest(Protocol.Function.GET_MULTI_VARIABLES, chunk.payload(), 4);
-                results.addAll(Replies.readValues(reply, chunk.items().size()));
-            }
-            return results;
+            }));
         });
     }
 
