@@ -89,7 +89,9 @@ byte[] markers = client.readArea(Protocol.Ids.NATIVE_THE_M_AREA_RID, 0, 8);
 
 Multi-item requests are split to fit the PLC's limits: `maxItemsPerRequest` (50) items and
 `maxRequestBytes` (900) bytes per request by default. A read has up to `maxParallel` (8) of them on
-their way at once; writes go one at a time.
+their way at once; writes go one at a time. Over a VPN, that took
+reading 800 values from 3325 to 743 ms on an S7-1512SP, from 3187 to 469 ms on an S7-1511-1 (TLS) and
+from 5658 to 2729 ms on an S7-1215C.
 
 ## Tags and typed values
 
