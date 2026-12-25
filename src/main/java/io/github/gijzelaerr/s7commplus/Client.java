@@ -499,7 +499,7 @@ public class Client implements AutoCloseable {
     public List<byte[]> dbReadMulti(List<DbRange> ranges) throws IOException {
         return retrying(() -> {
             Connection c = require();
-            return readChunks(c, plan(c, ranges, part -> {
+            List<byte[]> values = readChunks(c, plan(c, ranges, part -> {
                 List<Requests.Address> addresses = new ArrayList<>();
                 for (DbRange range : part) {
                     addresses.add(Requests.rangeAddress(Requests.dbArea(range.db()), Protocol.Ids.DB_VALUE_ACTUAL, range.start(),
@@ -507,7 +507,18 @@ public class Client implements AutoCloseable {
                 }
                 return Requests.readPayload(addresses, c.qualifierVersion());
             }));
+            for (int i = 0; i < values.size(); i++) {
+                checkSize(values.get(i), ranges.get(i).size());
+            }
+            return values;
         });
+    }
+
+    /** Refuses a value that is not the size that was asked for; null is a region the PLC could not read. */
+    static void checkSize(byte[] value, int size) throws S7CommPlusException {
+        if (value != null && value.length != size) {
+            throw new S7CommPlusException("The PLC returned " + value.length + " bytes for a read of " + size);
+        }
     }
 
     /** Writes bytes to a data block. */
@@ -563,6 +574,7 @@ public class Client implements AutoCloseable {
             if (value == null) {
                 throw new S7CommPlusException("Area read failed");
             }
+            checkSize(value, size);
             return value;
         });
     }
