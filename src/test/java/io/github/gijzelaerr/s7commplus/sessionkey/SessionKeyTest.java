@@ -148,17 +148,22 @@ class SessionKeyTest {
         byte[] key = Bytes.of("000102030405060708090a0b0c0d0e0f1011121314151617");
         byte[] first = "first".getBytes(StandardCharsets.UTF_8);
         byte[] second = "second".getBytes(StandardCharsets.UTF_8);
-        // Independent tags.
-        FragmentHmac verifier = new FragmentHmac(key);
+        // Independent tags, from an S7-1200 only.
+        FragmentHmac verifier = new FragmentHmac(key, KeyFamily.S7_1200);
         assertArrayEquals(first, verifier.verify(sealed(Bytes.hmacSha256(key, first), first)));
         assertArrayEquals(second, verifier.verify(sealed(Bytes.hmacSha256(key, second), second)));
+        for (KeyFamily family : new KeyFamily[] {KeyFamily.S7_1500, KeyFamily.PLCSIM}) {
+            FragmentHmac other = new FragmentHmac(key, family);
+            other.verify(sealed(Bytes.hmacSha256(key, first), first));
+            assertThrows(FragmentHmac.IntegrityFailure.class, () -> other.verify(sealed(Bytes.hmacSha256(key, second), second)));
+        }
         // Feed-forward: the second tag covers the first tag and the data.
-        verifier = new FragmentHmac(key);
+        verifier = new FragmentHmac(key, KeyFamily.PLCSIM);
         byte[] tag = Bytes.hmacSha256(key, first);
         verifier.verify(sealed(tag, first));
         assertArrayEquals(second, verifier.verify(sealed(Bytes.hmacSha256(key, tag, second), second)));
         // A wrong tag is refused.
-        FragmentHmac strict = new FragmentHmac(key);
+        FragmentHmac strict = new FragmentHmac(key, KeyFamily.S7_1500);
         assertThrows(FragmentHmac.IntegrityFailure.class, () -> strict.verify(sealed(new byte[32], first)));
     }
 

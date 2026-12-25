@@ -958,7 +958,7 @@ public final class Connection implements AutoCloseable {
             FrameReader.Message message = unsolicited ? reader.readUnsolicited(null) : reader.read(null);
             return message == null ? null : applicationData(message);
         }
-        FragmentHmac verifier = new FragmentHmac(sessionKey);
+        FragmentHmac verifier = new FragmentHmac(sessionKey, keyFamily);
         try {
             FrameReader.FragmentCheck check = (version, fragment) -> {
                 if (version != Protocol.V3) {
