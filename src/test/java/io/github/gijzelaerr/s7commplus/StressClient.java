@@ -61,6 +61,9 @@ public final class StressClient {
             return;
         }
         for (int i = 0; i < got.size(); i++) {
+            if (got.get(i) == null) { // a damaged reply can say that the PLC could not read an item
+                throw new S7CommPlusException("The PLC could not read item " + (i + 1));
+            }
             int at = (int) items.get(i).start() - start;
             compare(got.get(i), Arrays.copyOfRange(written, at, at + items.get(i).size()));
         }
@@ -131,7 +134,8 @@ public final class StressClient {
                 recovered = false;
                 System.err.println(e);
                 if (!(e instanceof IOException)) {
-                    unexpected.add(e + " at " + e.getStackTrace()[0]);
+                    StackTraceElement[] trace = e.getStackTrace(); // empty when the JVM leaves it out
+                    unexpected.add(e + (trace.length == 0 ? "" : " at " + trace[0]));
                 }
                 Thread.sleep(10);
             }
