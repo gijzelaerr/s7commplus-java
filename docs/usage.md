@@ -36,6 +36,10 @@ client.connect("192.168.1.10", 102, options);
 `client.connectionType(IsoTcpTransport.ConnectionType.PG)` connects as a programming device
 instead of an HMI.
 
+The client asks the PLC for no ServerSession.Role. `options.sessionRole(1L)` asks for the role of TIA
+Portal, which earlier versions always did; an S7-1200 was reported to refuse the client then while TIA
+Portal is online.
+
 ### TLS
 
 ```java
