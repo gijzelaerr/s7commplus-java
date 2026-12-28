@@ -65,6 +65,7 @@ public final class Connection implements AutoCloseable {
     private KeyFamily keyFamily = KeyFamily.S7_1500;
     private byte[] keyPublicKey;
     private String sessionKeyFingerprint;
+    private Long sessionRole;
     private boolean preLegitimized;
     private int activationKeyQualifier;
     private ScheduledExecutorService renewal;
@@ -88,11 +89,25 @@ public final class Connection implements AutoCloseable {
         TlsOptions tls;
         String password = "";
         String sessionKeyFingerprint;
+        Long sessionRole;
         byte[] sessionKeyKey2;
         Long renewalIntervalMillis = 25L * 60 * 1000;
 
         /** Options with the defaults. */
         public Options() {
+        }
+
+        /**
+         * The ServerSession.Role to ask the PLC for; null (default) sends none. 2 is what an HMI sends; 1 is
+         * what TIA Portal sends, and with it an S7-1200 was reported to refuse the client while TIA Portal
+         * is online.
+         */
+        public Options sessionRole(Long role) {
+            if (role != null && (role < 0 || role > 0xffffffffL)) {
+                throw new IllegalArgumentException("sessionRole must be from 0 to 0xffffffff");
+            }
+            sessionRole = role;
+            return this;
         }
 
         /** The timeout of the TCP connect and the session setup, in milliseconds (default 5000). */
@@ -272,6 +287,7 @@ public final class Connection implements AutoCloseable {
 
     /** Opens the session. */
     public void connect(Options options) throws IOException {
+        sessionRole = options.sessionRole;
         requestTimeout = options.requestTimeoutMillis != null ? options.requestTimeoutMillis : options.timeoutMillis;
         exploreTimeout = options.exploreTimeoutMillis;
         try {
@@ -453,7 +469,7 @@ public final class Connection implements AutoCloseable {
     private void createSession() throws IOException {
         int seq = nextSequence();
         byte[] request = ByteWriter.concat(requestHeader(Protocol.Function.CREATE_OBJECT, seq,
-                Protocol.Ids.OBJECT_NULL_SERVER_SESSION, 0x36), Requests.createObjectPayload());
+                Protocol.Ids.OBJECT_NULL_SERVER_SESSION, 0x36), Requests.createObjectPayload(sessionRole));
         link.send(frame(Protocol.V1, request));
         FrameReader.Message reply = reader.read(null);
         byte[] data = reply.data();

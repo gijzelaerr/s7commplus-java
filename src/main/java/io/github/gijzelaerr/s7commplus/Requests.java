@@ -197,9 +197,16 @@ public final class Requests {
                 .bytes(data).toByteArray();
     }
 
-    /** The CreateObject payload of the NullServerSession (s7commplus {@code _encode_create_object}). */
+    /** The CreateObject payload of the NullServerSession (s7commplus {@code _encode_create_object}), without a role. */
     public static byte[] createObjectPayload() {
+        return createObjectPayload(null);
+    }
+
+    /** {@link #createObjectPayload()} asking for ServerSession.Role {@code role}; null sends none. */
+    public static byte[] createObjectPayload(Long role) {
         String client = "s7commplus";
+        byte[] roleAttribute = role == null ? new byte[0]
+                : new ByteWriter().u8(Protocol.Element.ATTRIBUTE).vlqU32(299).u8(0).u8(DataType.UDINT).vlqU32(role).toByteArray();
         return new ByteWriter().u32(Protocol.Ids.OBJECT_SERVER_SESSION_CONTAINER).u8(0).u8(DataType.UDINT).vlqU32(0).u32(0)
                 .u8(Protocol.Element.START_OF_OBJECT).u32(Protocol.Ids.GET_NEW_RID_ON_SERVER)
                 .vlqU32(Protocol.Ids.CLASS_SERVER_SESSION).vlqU32(0).vlqU32(0)
@@ -208,7 +215,7 @@ public final class Requests {
                 .bytes(wstringAttribute(296, client))
                 .bytes(wstringAttribute(297, ""))
                 .bytes(wstringAttribute(298, client))
-                .u8(Protocol.Element.ATTRIBUTE).vlqU32(299).u8(0).u8(DataType.UDINT).vlqU32(1)
+                .bytes(roleAttribute)
                 .u8(Protocol.Element.ATTRIBUTE).vlqU32(Protocol.Ids.SERVER_SESSION_CLIENT_RID).u8(0).u8(DataType.RID)
                 .u32(0x80c3c901L)
                 .bytes(wstringAttribute(301, ""))
