@@ -43,7 +43,7 @@ public final class PlcInfo {
     public static final int RUN = 3;
     public static final int RUN_REDUNDANT = 4;
 
-    /** What the CPU reports about itself; a field is null when the PLC refused the read it comes from. */
+    /** What the CPU reports about itself; a field is null when the PLC refused the read it comes from or left the record empty. */
     public record Identification(String orderNumber, String serialNumber, Integer hardwareRevision, String firmware,
             String plantDesignation, String location, String installationDate, String additionalInformation, String moduleName) {}
 
@@ -215,7 +215,8 @@ public final class PlcInfo {
         }
     }
 
-    /** Decodes the replies to {@link #identificationReads}, keyed the same way; a refused read leaves its fields null. */
+    /** Decodes the replies to {@link #identificationReads}, keyed the same way; a refused read or an empty I&amp;M1 to I&amp;M3
+     * record, which a CPU with no project loaded returns, leaves its fields null. */
     public static Identification identification(Map<Long, byte[]> replies) throws S7CommPlusException {
         Map<Long, byte[]> records = new LinkedHashMap<>();
         String moduleName = null;
@@ -236,6 +237,8 @@ public final class PlcInfo {
                 moduleName = new String(v.value(), StandardCharsets.UTF_8);
             } else if (v.datatype() != DataType.BLOB) {
                 throw new S7CommPlusException(String.format("Malformed identification reply: expected the %s as a BLOB, got datatype 0x%02X", what, v.datatype()));
+            } else if (v.value().length == 0 && e.getKey() != IM0_DATA) {
+                LOG.info("The " + what + " is empty");
             } else {
                 records.put(e.getKey(), v.value());
             }

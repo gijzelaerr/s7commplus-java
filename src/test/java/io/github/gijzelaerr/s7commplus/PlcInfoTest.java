@@ -5,7 +5,9 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
+import java.util.Map;
 import org.junit.jupiter.api.Test;
 
 /** Operating state, identification and clock requests against s7commplus vectors. */
@@ -39,5 +41,17 @@ class PlcInfoTest {
         assertEquals("STOP", PlcInfo.parseCpuState(ByteWriter.unhex("00a3bf0000030000a3bf0100030000")));
         assertEquals("UNKNOWN", PlcInfo.parseCpuState(ByteWriter.unhex("00a3bf0000030001")));
         assertEquals("UNKNOWN", PlcInfo.parseCpuState(new byte[0]));
+    }
+
+    /** The replies of a CPU 1214C (firmware V4.7.3) with no project loaded (gijzelaerr/s7commplus-python#352). */
+    @Test
+    void emptyRecordsLeaveTheirFieldsNull() throws Exception {
+        Map<Long, byte[]> replies = new LinkedHashMap<>();
+        replies.put(PlcInfo.IM1_DATA, ByteWriter.unhex("0000001400000900000000"));
+        replies.put(PlcInfo.IM2_DATA, ByteWriter.unhex("0000001400000b00000000"));
+        replies.put(PlcInfo.IM3_DATA, ByteWriter.unhex("0000001400000d00000000"));
+        assertEquals(new PlcInfo.Identification(null, null, null, null, null, null, null, null, null), PlcInfo.identification(replies));
+        byte[] empty = replies.get(PlcInfo.IM1_DATA);
+        assertThrows(S7CommPlusException.class, () -> PlcInfo.identification(Map.of(PlcInfo.IM0_DATA, empty)));
     }
 }
