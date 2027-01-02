@@ -930,7 +930,7 @@ public class Client implements AutoCloseable {
 
     /**
      * Lists every tag of the data blocks and native areas (s7commplus {@code browse()}): the data
-     * blocks, each one's type-info RID (a read of its LID 1), then an EXPLORE of the type-info
+     * blocks, their type-info RIDs (a read of LID 1 of each), then an EXPLORE of the type-info
      * container, combined into the symbol tree and flattened. Also refreshes the tag catalog the
      * named reads and writes use. Experimental, as in s7commplus.
      */
@@ -938,16 +938,13 @@ public class Client implements AutoCloseable {
         return retrying(() -> {
             List<TypeInfoTree.Node> roots = new ArrayList<>();
             List<ProgramObject> blocks = listDatablocks();
-            for (ProgramObject block : blocks) {
-                Long number = block.number();
-                if (number == null || number == 0 || block.rid() == 0) {
-                    continue;
+            List<ProgramObject> numbered = blocks.stream()
+                    .filter(block -> block.number() != null && block.number() != 0 && block.rid() != 0).toList();
+            List<Long> typeInfoRids = typeInfoRids(numbered.stream().map(ProgramObject::rid).toList());
+            for (int i = 0; i < numbered.size(); i++) {
+                if (typeInfoRids.get(i) != 0) { // 0: a data block in load memory only
+                    roots.add(TypeInfoTree.Node.root(numbered.get(i).name(), numbered.get(i).rid(), typeInfoRids.get(i)));
                 }
-                long typeInfoRid = typeInfoRid(block.rid());
-                if (typeInfoRid == 0) {
-                    continue; // load-memory-only data block
-                }
-                roots.add(TypeInfoTree.Node.root(block.name(), block.rid(), typeInfoRid));
             }
             for (TypeInfoTree.ProcessArea area : TypeInfoTree.PROCESS_AREAS) {
                 roots.add(TypeInfoTree.Node.root(area.name(), area.accessRid(), area.typeInfoRid()));
@@ -1072,9 +1069,27 @@ public class Client implements AutoCloseable {
         return refreshCachesIfProgramChanged();
     }
 
-    /** A data block's type-info RID: its LID 1 (0 when it has no readable value). */
-    private long typeInfoRid(long dbRid) throws IOException {
-        byte[] raw = readSymbolicMulti(List.of(new SymbolicItem(dbRid, List.of(1L), 0))).get(0);
+    /** The type-info RID of each data block: its LID 1 (0 for one that has no readable value). */
+    private List<Long> typeInfoRids(List<Long> dbRids) throws IOException {
+        List<Long> rids = new ArrayList<>();
+        int most = maxItemsPerRequest > 0 ? maxItemsPerRequest : Math.max(1, dbRids.size());
+        for (int start = 0; start < dbRids.size(); start += most) {
+            List<SymbolicItem> items = dbRids.subList(start, Math.min(dbRids.size(), start + most)).stream()
+                    .map(dbRid -> new SymbolicItem(dbRid, List.of(1L), 0)).toList();
+            List<byte[]> values = readSymbolicMulti(items);
+            if (items.size() > 1 && values.stream().allMatch(java.util.Objects::isNull)) {
+                // The PLC may have refused the request as a whole: ask for each data block alone.
+                values = new ArrayList<>();
+                for (SymbolicItem item : items) {
+                    values.addAll(readSymbolicMulti(List.of(item)));
+                }
+            }
+            values.forEach(raw -> rids.add(typeInfoRid(raw)));
+        }
+        return rids;
+    }
+
+    private static long typeInfoRid(byte[] raw) {
         if (raw == null || raw.length < 4) {
             return 0;
         }
