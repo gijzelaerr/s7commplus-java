@@ -56,6 +56,7 @@ public class Client implements AutoCloseable {
     private final java.util.Set<Long> retiredAlarmSubscriptions = new java.util.HashSet<>();
     private final java.util.Deque<byte[]> alarmFrames = new java.util.ArrayDeque<>();
     private static final int MAX_QUEUED_ALARM_FRAMES = 100;
+    private final Map<Long, BlockWatch> blockWatches = new java.util.concurrent.ConcurrentHashMap<>();
     private IsoTcpTransport.ConnectionType connectionType = IsoTcpTransport.ConnectionType.HMI;
     // What the last connect() was given, for reconnect(); null before connect() and after close()
     private ConnectParams params;
@@ -457,10 +458,11 @@ public class Client implements AutoCloseable {
             if (params == null) {
                 return false;
             }
-            if (!subscriptions.isEmpty() || !subscriptions.pendingRestore().isEmpty() || !alarmSubscriptions.isEmpty()) {
-                throw new S7CommPlusException.ConnectionLostException("Connection lost while data or alarm subscriptions "
+            if (!subscriptions.isEmpty() || !subscriptions.pendingRestore().isEmpty() || !alarmSubscriptions.isEmpty()
+                    || !blockWatches.isEmpty()) {
+                throw new S7CommPlusException.ConnectionLostException("Connection lost while subscriptions or block watches "
                         + "depend on the session; auto-reconnect does not rebuild it silently. Call reconnect(), then "
-                        + "resubscribe() (or forgetLostSubscriptions()) and create alarm subscriptions again.", lost);
+                        + "resubscribe() (or forgetLostSubscriptions()) and create alarm subscriptions and block watches again.", lost);
             }
             long now = System.nanoTime();
             if (autoReconnected && now - lastAutoReconnect < autoReconnectMinIntervalNanos) {
@@ -612,9 +614,16 @@ public class Client implements AutoCloseable {
      * @param knowhowProtected whether Block.KnowhowProtected marks the block protected: a non-zero
      *     integer, or another form
      * @param unlinked the first byte of Block.Unlinked is non-zero
+     * @param classFlags the flags of the object's class, as sent
      */
     public record ProgramObject(long rid, long classId, String name, Long blockNumber, Long languageCode,
-            boolean knowhowProtected, boolean unlinked) {
+            boolean knowhowProtected, boolean unlinked, long classFlags) {
+        /** An object without class flags. */
+        public ProgramObject(long rid, long classId, String name, Long blockNumber, Long languageCode, boolean knowhowProtected,
+                boolean unlinked) {
+            this(rid, classId, name, blockNumber, languageCode, knowhowProtected, unlinked, 0);
+        }
+
         /**
          * An object without language, protection or unlinked flag.
          *
@@ -624,7 +633,17 @@ public class Client implements AutoCloseable {
          * @param blockNumber Block.BlockNumber, or null
          */
         public ProgramObject(long rid, long classId, String name, Long blockNumber) {
-            this(rid, classId, name, blockNumber, null, false, false);
+            this(rid, classId, name, blockNumber, null, false, false, 0);
+        }
+
+        /** {@code DB}, {@code FB}, {@code FC}, {@code OB}, {@code SFB} or {@code SFC}, or null for an object that is no block. */
+        public String blockType() {
+            return BlockProperties.blockType(classId, rid);
+        }
+
+        /** Whether it is a block of a safety program. */
+        public boolean isFailsafe() {
+            return (classFlags & BlockProperties.FAILSAFE_CLASS_FLAG) != 0;
         }
 
         /** The block language name, or null when the reply did not carry it. */
@@ -678,12 +697,55 @@ public class Client implements AutoCloseable {
         return Blobs.findAndDecompress(explore(exploreId, attributes));
     }
 
-    private static final List<String> BLOCK_TYPES = List.of("DB", "FB", "FC", "OB");
+    private static final List<String> BLOCK_TYPES = List.of("DB", "FB", "FC", "OB", "SFB", "SFC");
 
     private static void checkBlockType(String blockType) {
         if (!BLOCK_TYPES.contains(blockType)) {
-            throw new IllegalArgumentException("Block type " + blockType + " is not one of DB, FB, FC, OB");
+            throw new IllegalArgumentException("Block type " + blockType + " is not one of DB, FB, FC, OB, SFB, SFC");
         }
+    }
+
+    private static void checkBlockNumber(int number, String blockType) {
+        if (number < 1 || number > 0xffff) {
+            throw new IllegalArgumentException(
+                    (blockType.equals("DB") ? "Data block" : blockType) + " number " + number + " is not 1 to 65535");
+        }
+    }
+
+    /** The RelationId of the block with {@code name}, or with {@code number} when the name is null. */
+    static long findBlock(List<ProgramObject> objects, String blockType, String name, int number) throws S7CommPlusException {
+        for (String wanted : List.of(blockType, "S" + blockType)) {
+            for (ProgramObject object : objects) {
+                boolean type = wanted.equals("DB") ? object.isDatablock() : wanted.equals(object.blockType());
+                if (type && (name != null ? name.equals(object.name())
+                        : object.blockNumber() != null && object.blockNumber() == number)) {
+                    return object.rid();
+                }
+            }
+        }
+        throw new S7CommPlusException("No " + (blockType.equals("DB") ? "data block" : blockType)
+                + (name != null ? " named " + name : " numbered " + number));
+    }
+
+    /**
+     * The RelationId of a block by name, from {@link #programObjects()}. A system block is also
+     * found as an FB or FC when no other block has the name.
+     *
+     * @param blockType {@code DB}, {@code FB}, {@code FC}, {@code OB}, {@code SFB} or {@code SFC}
+     * @throws IllegalArgumentException if the block type is not one of those
+     * @throws S7CommPlusException if no such block exists
+     */
+    public long findBlock(String name, String blockType) throws IOException {
+        checkBlockType(blockType);
+        return findBlock(programObjects(), blockType, name, 0);
+    }
+
+    /** {@link #findBlock(String, String)} by number. A data block's is built from its number, without asking the PLC. */
+    public long findBlock(int number, String blockType) throws IOException {
+        checkBlockType(blockType);
+        checkBlockNumber(number, blockType);
+        return blockType.equals("DB") ? Protocol.Ids.DB_ACCESS_AREA_BASE | number
+                : findBlock(programObjects(), blockType, null, number);
     }
 
     /** {@link #blockProperties(String, String)} of a data block. */
@@ -700,23 +762,16 @@ public class Client implements AutoCloseable {
      * The properties TIA Portal shows for a block given by name (s7commplus
      * {@code block_properties}): sizes, times, title, comment, header and, for a data block, its
      * kind. Looks the block up with {@link #programObjects()} first, then sends one EXPLORE of it.
-     * An OB is found only if its class is a program-cycle (2647) or cyclic-interrupt (2640) OB.
+     * An OB is found only if its class is a program-cycle (2647), cyclic-interrupt (2640), MC_Servo
+     * (4637) or MC_Interpolator (4639) OB.
      * Experimental; s7commplus verified it on S7-1500 only.
      *
-     * @param blockType {@code DB}, {@code FB}, {@code FC} or {@code OB}
+     * @param blockType {@code DB}, {@code FB}, {@code FC}, {@code OB}, {@code SFB} or {@code SFC}
      * @throws IllegalArgumentException if the block type is not one of those
      * @throws S7CommPlusException if no such block exists, or the reply is malformed or an error
      */
     public BlockProperties blockProperties(String name, String blockType) throws IOException {
-        checkBlockType(blockType);
-        for (ProgramObject object : programObjects()) {
-            boolean match = blockType.equals("DB") ? object.isDatablock()
-                    : blockType.equals(BlockProperties.BLOCK_TYPES.get(object.classId()));
-            if (match && name.equals(object.name())) {
-                return blockProperties(object.rid());
-            }
-        }
-        throw new S7CommPlusException("No " + (blockType.equals("DB") ? "data block" : blockType) + " named " + name);
+        return blockProperties(findBlock(name, blockType));
     }
 
     /**
@@ -724,27 +779,12 @@ public class Client implements AutoCloseable {
      * data block's RID is built from its number; an FB, FC or OB is looked up first, as FBs sit
      * in more than one RID area.
      *
-     * @throws IllegalArgumentException if the block type is not DB, FB, FC or OB, or the number
+     * @throws IllegalArgumentException if the block type is not one of those, or the number
      *     is not 1 to 65535
      */
     public BlockProperties blockProperties(int number, String blockType) throws IOException {
-        checkBlockType(blockType);
-        if (number < 1 || number > 0xffff) {
-            throw new IllegalArgumentException(
-                    (blockType.equals("DB") ? "Data block" : blockType) + " number " + number + " is not 1 to 65535");
-        }
-        if (blockType.equals("DB")) {
-            return blockProperties(Protocol.Ids.DB_ACCESS_AREA_BASE | number);
-        }
-        for (ProgramObject object : programObjects()) {
-            if (blockType.equals(BlockProperties.BLOCK_TYPES.get(object.classId())) && object.blockNumber() != null
-                    && object.blockNumber() == number) {
-                return blockProperties(object.rid());
-            }
-        }
-        throw new S7CommPlusException("No " + blockType + " numbered " + number);
+        return blockProperties(findBlock(number, blockType));
     }
-
 
     /** {@link #getComments(int, int)} with at most 1000000 comments and 64 levels. */
     public Comments getComments() throws IOException {
@@ -766,6 +806,7 @@ public class Client implements AutoCloseable {
         collector.add(explore(Protocol.Ids.NATIVE_THE_PLC_PROGRAM_RID, Comments.ATTRIBUTES));
         return collector.resolve(maxComments, maxDepth);
     }
+
     private BlockProperties blockProperties(long rid) throws IOException {
         byte[] reply = require().sendRequest(Protocol.Function.EXPLORE,
                 Requests.explorePayload(rid, BlockProperties.ATTRIBUTES), 5);
@@ -1434,6 +1475,9 @@ public class Client implements AutoCloseable {
             }
             byte[] frame = c.receiveNotification((int) remaining);
             long frameSubscription = Subscriptions.subscriptionId(frame);
+            if (queueBlockWatchFrame(frameSubscription, frame)) {
+                continue;
+            }
             if (alarmSubscriptions.contains(frameSubscription)) {
                 queueAlarmFrame(frame);
                 continue;
@@ -1557,6 +1601,15 @@ public class Client implements AutoCloseable {
      * @throws S7CommPlusException.TimeoutException when none arrives in time
      */
     public Alarms.Notification receiveAlarmNotification(Collection<Long> languageIds, int timeoutMillis) throws IOException {
+        return receiveAlarmNotification(languageIds, timeoutMillis, null);
+    }
+
+    /**
+     * {@link #receiveAlarmNotification(Collection, int)} that also fills in the texts of text
+     * lists ({@link #getTextLists}), as {@link #readAlarms(Collection, TextLists)} does.
+     */
+    public Alarms.Notification receiveAlarmNotification(Collection<Long> languageIds, int timeoutMillis, TextLists lists)
+            throws IOException {
         Connection c = require();
         long deadline = System.nanoTime() + timeoutMillis * 1_000_000L;
         while (true) {
@@ -1569,19 +1622,26 @@ public class Client implements AutoCloseable {
                 frame = c.receiveNotification((int) remaining);
             }
             long frameSubscription = Subscriptions.subscriptionId(frame);
-            if (subscriptions.contains(frameSubscription)) {
-                Subscriptions.Notification notification = Subscriptions.parse(frame);
-                Integer credit = subscriptions.route(notification);
-                if (credit != null && credit > 0) {
-                    c.sendSubscriptionCredit(frameSubscription, credit);
-                }
+            if (queueBlockWatchFrame(frameSubscription, frame) || routeDataFrame(c, frameSubscription, frame)) {
                 continue;
             }
             if (retiredAlarmSubscriptions.contains(frameSubscription)) {
                 continue;
             }
-            return Alarms.parseNotification(frame, languageIds);
+            return Alarms.parseNotification(frame, languageIds, lists);
         }
+    }
+
+    /** Whether the frame was of a data subscription, which then has it. */
+    private boolean routeDataFrame(Connection c, long subscriptionId, byte[] frame) throws IOException {
+        if (!subscriptions.contains(subscriptionId)) {
+            return false;
+        }
+        Integer credit = subscriptions.route(Subscriptions.parse(frame));
+        if (credit != null && credit > 0) {
+            c.sendSubscriptionCredit(subscriptionId, credit);
+        }
+        return true;
     }
 
     /**
@@ -1589,9 +1649,497 @@ public class Client implements AutoCloseable {
      * consume a subscription), with texts in {@code languageIds} (all when null).
      */
     public List<Alarms.Alarm> readAlarms(Collection<Long> languageIds) throws IOException {
+        return readAlarms(languageIds, null);
+    }
+
+    /**
+     * {@link #readAlarms(Collection)} that also fills in the texts of text lists, which
+     * {@link #getTextLists} reads. Without them such a token stays in the text. An alarm whose
+     * texts hold for every language then has them in each language of {@code lists}.
+     */
+    public List<Alarms.Alarm> readAlarms(Collection<Long> languageIds, TextLists lists) throws IOException {
         Connection c = require();
         byte[] reply = c.sendRequest(Protocol.Function.EXPLORE, Alarms.exploreRequest(), 5);
-        return Alarms.parseExplore(reply, languageIds);
+        return Alarms.parseExplore(reply, languageIds, lists);
+    }
+
+    // --- The program's texts and folders --------------------------------------------------------
+
+    private List<Explored> exploreObjects(long exploreId, List<Long> attributes) throws IOException {
+        return retrying(() -> {
+            byte[] reply = explore(exploreId, attributes);
+            return Explored.parse(reply, require().usesIntegrityId());
+        });
+    }
+
+    private static boolean isServiceResult(S7CommPlusException.ReturnValueException e, int result) {
+        ReturnValue value = ReturnValue.of(e.returnValue());
+        return value.source() == ReturnValue.SOURCE_OMS && value.code() == result;
+    }
+
+    /** {@link #exploreObjects}, or null when the PLC has no such object and it is optional. */
+    private List<Explored> exploreIfFound(long exploreId, List<Long> attributes, boolean optional) throws IOException {
+        try {
+            return exploreObjects(exploreId, attributes);
+        } catch (S7CommPlusException.ReturnValueException e) {
+            if (optional && isServiceResult(e, ReturnValue.SERVICE_OBJECT_NOT_FOUND)) {
+                return null;
+            }
+            throw e;
+        }
+    }
+
+    /** The Windows LCIDs of the project languages. */
+    public List<Long> getLanguages() throws IOException {
+        return TextLibrary.languages(exploreObjects(TextLibrary.TEXT_CONTAINER_RID, List.of(TextLibrary.LANGUAGES)));
+    }
+
+    /** {@link #getTextLists(Collection)} in every project language. */
+    public TextLists getTextLists() throws IOException {
+        return getTextLists(null);
+    }
+
+    /**
+     * The text lists of the program and of the system diagnostics in the given languages, and
+     * those of no language.
+     *
+     * @param languageIds Windows LCIDs, or null for every project language
+     */
+    public TextLists getTextLists(Collection<Long> languageIds) throws IOException {
+        List<Long> languages = languageIds == null ? getLanguages() : List.copyOf(languageIds);
+        java.util.Set<Long> wanted = new java.util.LinkedHashSet<>(List.of(0L));
+        wanted.addAll(languages);
+        List<TextLists.TextList> lists = new ArrayList<>();
+        for (long language : wanted) {
+            List<Explored> objects = exploreIfFound(TextLibrary.TEXT_LISTS_BASE + language, List.of(),
+                    languageIds == null || language == 0);
+            if (objects != null) {
+                lists.addAll(TextLibrary.textLists(objects, language));
+            }
+        }
+        Map<String, Integer> names = new LinkedHashMap<>(TextLists.PRODIAG_NAMES);
+        List<Explored> diagnostics = exploreIfFound(TextLibrary.SYSTEM_DIAGNOSTICS_RID, List.of(TextLibrary.TEXT_LIST_NAMES), true);
+        if (diagnostics != null) {
+            names.putAll(TextLibrary.textListNames(diagnostics));
+        }
+        return new TextLists(languages, lists, names);
+    }
+
+    /** {@link #getAlarmTexts(Collection)} in every project language. */
+    public List<Alarms.ConfiguredAlarm> getAlarmTexts() throws IOException {
+        return getAlarmTexts(null);
+    }
+
+    /**
+     * The texts of every alarm the PLC can raise, whether it is active or not, one language after
+     * the other. Their tokens are not filled in.
+     *
+     * @param languageIds Windows LCIDs, or null for every project language
+     */
+    public List<Alarms.ConfiguredAlarm> getAlarmTexts(Collection<Long> languageIds) throws IOException {
+        List<Alarms.ConfiguredAlarm> out = new ArrayList<>();
+        for (long language : languageIds == null ? getLanguages() : languageIds) {
+            List<Explored> objects = exploreIfFound(TextLibrary.ALARM_TEXTS_BASE + language, List.of(), languageIds == null);
+            if (objects != null) {
+                out.addAll(TextLibrary.alarmTexts(objects, language));
+            }
+        }
+        return out;
+    }
+
+    /** The alarm classes of the project: the two that every project has and those the blocks of the PLC use. */
+    public List<Alarms.AlarmClass> getAlarmClasses() throws IOException {
+        return TextLibrary.alarmClasses(
+                exploreObjects(Protocol.Ids.NATIVE_THE_PLC_PROGRAM_RID, List.of(TextLibrary.BLOCK_ALARM_DESCRIPTION)));
+    }
+
+    /**
+     * The blocks, data types and tag tables of the program with the folders they are in in TIA
+     * Portal. Experimental, as in s7commplus.
+     */
+    public ProgramStructure getProgramStructure() throws IOException {
+        return ProgramStructure.parse(
+                exploreObjects(ProgramStructure.ES_INFO_RID, List.of(ProgramStructure.CONSTANTS_GLOBAL_SYMBOLICS)));
+    }
+
+    // --- Cycle time, memory and limits ----------------------------------------------------------
+
+    private Map<Integer, java.math.BigInteger> readVariables(java.util.function.IntFunction<byte[]> payload, int count,
+            String operation) throws IOException {
+        return retrying(() -> {
+            Connection c = require();
+            return CpuUsage.variables(c.sendRequest(Protocol.Function.GET_MULTI_VARIABLES, payload.apply(c.qualifierVersion()), 4),
+                    count, operation);
+        });
+    }
+
+    private Map<Integer, java.math.BigInteger> readVariables(long object, List<Long> variables, String operation)
+            throws IOException {
+        return readVariables(version -> CpuUsage.variablesPayload(object, variables, version), variables.size(), operation);
+    }
+
+    /** The cycle times that TIA Portal's "Online &amp; diagnostics" shows. */
+    public CpuUsage.CycleTime getCycleTime() throws IOException {
+        return CpuUsage.cycleTime(readVariables(Protocol.Ids.NATIVE_THE_CPU_EXEC_UNIT_RID, CpuUsage.CYCLE_TIME_VARIABLES,
+                "Read of the cycle time"));
+    }
+
+    /** The memories that TIA Portal's "Online &amp; diagnostics" shows. */
+    public CpuUsage.MemoryUsage getMemoryUsage() throws IOException {
+        return CpuUsage.memoryUsage(
+                readVariables(PlcInfo.NATIVE_THE_CPU_COMMON_RID, CpuUsage.MEMORY_VARIABLES, "Read of the memory usage"),
+                readVariables(CpuUsage.NATIVE_THE_CARD_READER_WRITER_RID, CpuUsage.MEMORY_CARD_VARIABLES, null));
+    }
+
+    /** How many tags a request may hold and how many subscriptions the CPU has, in use and free. */
+    public CpuUsage.CommunicationLimits getCommunicationLimits() throws IOException {
+        return CpuUsage.limits(readVariables(CpuUsage::limitsPayload, CpuUsage.LIMIT_COUNT, "Read of the communication limits"));
+    }
+
+    // --- Snapshots ------------------------------------------------------------------------------
+
+    private static PValue readBlockValue(Connection c, int number, List<Long> address, int datatype, String what)
+            throws IOException {
+        byte[] reply = c.sendRequest(Protocol.Function.GET_VAR_SUBSTREAMED,
+                Requests.getVarSubstreamedPayload(Requests.dbArea(number), address), 4);
+        return DataBlockSnapshot.value(reply, datatype, "Read of the " + what + " of DB" + number);
+    }
+
+    private static long[] readBlockLayout(Connection c, int number) throws IOException {
+        return new long[] {
+            readBlockValue(c, number, List.of(Protocol.Ids.DB_VALUE_ACTUAL, DataBlockSnapshot.TYPE_INFO), DataType.RID,
+                    "type info").bits(),
+            readBlockValue(c, number, List.of(Protocol.Ids.DB_VALUE_ACTUAL, DataBlockSnapshot.LAYOUT_STAMP), DataType.ULINT,
+                    "layout stamp").bits()};
+    }
+
+    private DataBlockSnapshot readBlockValues(int number, long values) throws IOException {
+        Requests.dbArea(number); // checks the number
+        return retrying(() -> {
+            Connection c = require();
+            synchronized (c) {
+                long[] layout = readBlockLayout(c, number);
+                List<byte[]> parts = new ArrayList<>();
+                for (DataBlockSnapshot.Part part : DataBlockSnapshot.PARTS) {
+                    parts.add(readBlockValue(c, number, List.of(values, part.id()), DataType.BLOB, part.name() + " values").data());
+                }
+                return new DataBlockSnapshot(number, layout[0], layout[1], parts.get(0), parts.get(1), parts.get(2));
+            }
+        });
+    }
+
+    /** Reads every value of a data block at once. */
+    public DataBlockSnapshot takeSnapshot(int number) throws IOException {
+        return readBlockValues(number, Protocol.Ids.DB_VALUE_ACTUAL);
+    }
+
+    /**
+     * Writes the start values the PLC holds for a data block to its actual values. It overwrites
+     * every value of the block, as {@link #loadSnapshot} does, and needs the same session.
+     */
+    public void resetToStartValues(int number) throws IOException {
+        loadSnapshot(readBlockValues(number, DataBlockSnapshot.DB_VALUE_INITIAL));
+    }
+
+    private static void setVariable(Connection c, long object, long attribute, byte[] value, String operation)
+            throws IOException {
+        Replies.checkReturnValue(c.sendRequest(Protocol.Function.SET_VARIABLE,
+                Requests.setVariablePayload(object, attribute, value), 4), operation);
+    }
+
+    /**
+     * Writes a snapshot back to its data block, over every value the block holds.
+     *
+     * <p>It needs a session with {@link Connection.Options#sessionRole} 1. A CPU 1511-1 PN FW
+     * V2.9.9 and a CPU 1512SP F-1 PN FW V4.1.6 accept it so; a CPU 1211C FW V4.7 refuses it with
+     * that role too. Nothing is written when the block no longer has the layout of the snapshot, or
+     * when a part does not fit in one request of {@link #maxRequestBytes()}: loading such a block
+     * has not been captured. The parts are written one after another, so a failure can leave some
+     * of them written; the message says which.
+     *
+     * @throws IllegalArgumentException if a part does not fit in a request; nothing is sent
+     */
+    public void loadSnapshot(DataBlockSnapshot snapshot) throws IOException {
+        Connection c = require();
+        long area = Requests.dbArea(snapshot.number());
+        List<byte[]> payloads = new ArrayList<>();
+        for (int i = 0; i < DataBlockSnapshot.PARTS.size(); i++) {
+            DataBlockSnapshot.Part part = DataBlockSnapshot.PARTS.get(i);
+            byte[] data = snapshot.parts().get(i);
+            byte[] payload = Requests.setVarSubstreamedPayload(area, List.of(Protocol.Ids.DB_VALUE_ACTUAL, part.id()),
+                    Requests.blobValue(data));
+            int size = payload.length + c.requestFrameOverhead();
+            if (size > maxRequestBytes) {
+                throw new IllegalArgumentException("The " + data.length + " bytes of " + part.name() + " values of DB"
+                        + snapshot.number() + " need a " + size + "-byte request, over maxRequestBytes " + maxRequestBytes
+                        + "; loading a block this large is not supported");
+            }
+            payloads.add(payload);
+        }
+        synchronized (c) {
+            // TIA Portal brackets the writes with two writes of this variable of its session: false
+            // before the first and Null after the last.
+            try {
+                setVariable(c, c.sessionId(), DataBlockSnapshot.SESSION_COLLABORATION_TOKEN, new byte[] {0, DataType.BOOL, 0},
+                        "Start of loading data block values");
+            } catch (S7CommPlusException.ReturnValueException e) {
+                if (isServiceResult(e, ReturnValue.SERVICE_NOT_ALLOWED)) {
+                    throw new S7CommPlusException.ReturnValueException(e.getMessage() + ". Nothing was written; loading needs a "
+                            + "connection with session role 1, and a CPU 1211C FW V4.7 refuses it with that role too", e.returnValue());
+                }
+                throw e;
+            }
+            List<String> attempted = new ArrayList<>();
+            try {
+                loadParts(c, snapshot, payloads, attempted);
+            } catch (IOException | RuntimeException e) {
+                try {
+                    if (c.connected()) {
+                        endLoading(c);
+                    }
+                } catch (IOException | RuntimeException later) {
+                    e.addSuppressed(later);
+                }
+                if (attempted.isEmpty()) {
+                    throw e;
+                }
+                throw new S7CommPlusException(e.getMessage() + " (the " + String.join(" and ", attempted) + " values of DB"
+                        + snapshot.number() + " may have been written)", e);
+            }
+            endLoading(c);
+        }
+    }
+
+    private static void endLoading(Connection c) throws IOException {
+        setVariable(c, c.sessionId(), DataBlockSnapshot.SESSION_COLLABORATION_TOKEN, new byte[] {0, DataType.NULL},
+                "End of loading data block values, which were written");
+    }
+
+    private static void loadParts(Connection c, DataBlockSnapshot snapshot, List<byte[]> payloads, List<String> attempted)
+            throws IOException {
+        int number = snapshot.number();
+        long[] layout = readBlockLayout(c, number);
+        boolean same = layout[0] == snapshot.typeInfoRid() && layout[1] == snapshot.layoutStamp();
+        for (int i = 0; i < payloads.size(); i++) {
+            DataBlockSnapshot.Part part = DataBlockSnapshot.PARTS.get(i);
+            long size = readBlockValue(c, number, List.of(Protocol.Ids.DB_VALUE_ACTUAL, part.id(), DataBlockSnapshot.SIZE),
+                    DataType.UDINT, "size of the " + part.name() + " values").bits();
+            same &= size == snapshot.parts().get(i).length;
+        }
+        if (!same) {
+            throw new S7CommPlusException("DB" + number + " in the PLC no longer has the layout of the snapshot; nothing was written");
+        }
+        for (int i = 0; i < payloads.size(); i++) {
+            String name = DataBlockSnapshot.PARTS.get(i).name();
+            attempted.add(name);
+            Replies.checkReturnValue(c.sendRequest(Protocol.Function.SET_VAR_SUBSTREAMED, payloads.get(i), 4),
+                    "Write of the " + name + " values of DB" + number);
+        }
+    }
+
+    // --- Trace jobs and block watches -----------------------------------------------------------
+
+    /**
+     * The trace jobs in the PLC, those of TIA Portal too; {@code withResults} reads their
+     * recordings as well. Experimental, as everything in {@link Traces}.
+     */
+    public List<Traces.Trace> getTraces(boolean withResults) throws IOException {
+        return Traces.traces(exploreObjects(Traces.JOB_CONTAINER_RID, Traces.traceAttributes(withResults)));
+    }
+
+    /** The trace measurements saved on the PLC's memory card; none on a PLC that saves no measurements. */
+    public List<Traces.StoredTrace> getStoredTraces(boolean withResults) throws IOException {
+        List<Explored> objects = exploreIfFound(Traces.MEASUREMENTS_RID, Traces.measurementAttributes(withResults), true);
+        return objects == null ? List.of() : Traces.storedTraces(objects);
+    }
+
+    private static List<Long> createObjects(Connection c, byte[] payload, int count, String operation) throws IOException {
+        byte[] reply = c.sendRequest(Protocol.Function.CREATE_OBJECT, payload, payload.length - 11);
+        Replies.checkReturnValue(reply, operation);
+        List<Long> ids = Subscriptions.parseCreated(reply).objectIds();
+        if (ids.size() < count) {
+            throw new S7CommPlusException(operation + ": the PLC returned " + ids.size() + " of " + count + " object ids");
+        }
+        return ids;
+    }
+
+    private static void deleteObject(Connection c, long id, String operation) throws IOException {
+        Replies.checkReturnValue(c.sendRequest(Protocol.Function.DELETE_OBJECT,
+                Subscriptions.deleteRequest(id, c.qualifierVersion()), 4), operation);
+    }
+
+    /**
+     * Installs a trace job in the PLC and returns its object id. It was never run on a PLC. It
+     * changes the PLC: the job uses its memory and cycle time until {@link #deleteTrace}. When the
+     * trigger came, {@link #getTraces} has the recording; see {@link Traces.Trace#completed}. When
+     * enabling the job fails, the message has its id, for the job is in the PLC.
+     */
+    public long createTrace(Traces.Job job) throws IOException {
+        byte[] payload = job.payload();
+        Connection c = require();
+        synchronized (c) {
+            long id = createObjects(c, payload, 1, "Creation of the trace").get(0);
+            if (job.enabled()) {
+                try {
+                    setTraceEnabled(id, true);
+                } catch (IOException e) {
+                    throw new S7CommPlusException(String.format("%s (the trace job 0x%X is in the PLC, and was not enabled)",
+                            e.getMessage(), id), e);
+                }
+            }
+            return id;
+        }
+    }
+
+    /**
+     * Has a trace job wait for its trigger, again if it already recorded, or stops it. It was
+     * never run on a PLC.
+     */
+    public void setTraceEnabled(long traceId, boolean enabled) throws IOException {
+        setVariable(require(), traceId, Traces.JOB_ENABLED_CONFIGURED, new byte[] {0, DataType.BOOL, (byte) (enabled ? 1 : 0)},
+                "Enabling or disabling the trace");
+    }
+
+    /**
+     * Removes a trace job and its recording from the PLC. It was never run on a PLC.
+     *
+     * @throws S7CommPlusException if the PLC has no trace with that id; nothing is deleted
+     */
+    public void deleteTrace(long traceId) throws IOException {
+        if (getTraces(false).stream().noneMatch(trace -> trace.objectId() == traceId)) {
+            throw new S7CommPlusException(String.format("The PLC has no trace 0x%X", traceId));
+        }
+        deleteObject(require(), traceId, "Deletion of the trace");
+    }
+
+    /** Deletes a trace measurement from the PLC's memory card, as {@link #deleteTrace} does a trace job. */
+    public void deleteStoredTrace(long traceId) throws IOException {
+        if (getStoredTraces(false).stream().noneMatch(trace -> trace.objectId() == traceId)) {
+            throw new S7CommPlusException(String.format("The PLC has no trace measurement 0x%X", traceId));
+        }
+        deleteObject(require(), traceId, "Deletion of the trace measurement");
+    }
+
+    /** The job and the subscription reference of a block watch, and its reports that wait to be read. */
+    private record BlockWatch(long job, long reference, java.util.Deque<byte[]> frames) {}
+
+    private boolean queueBlockWatchFrame(long subscriptionId, byte[] frame) {
+        BlockWatch watch = blockWatches.get(subscriptionId);
+        if (watch == null) {
+            return false;
+        }
+        watch.frames().addLast(frame); // the PLC sends one report for each credit, so the queue stays short
+        return true;
+    }
+
+    private static void addBlockWatchCredit(Connection c, BlockWatch watch) throws IOException {
+        setVariable(c, watch.reference(), Traces.WATCH_REFERENCE_ADD_CREDIT, new byte[] {0, DataType.USINT, 1},
+                "Request of a block watch report");
+    }
+
+    /**
+     * Has the PLC report the values inside a running block, as TIA Portal's block editor shows them
+     * online, and returns the id of the watch. It was never run on a PLC. It changes the PLC:
+     * watching takes cycle time until {@link #deleteBlockWatch} or the end of the connection. When
+     * the PLC refuses it, what was made before is removed again.
+     *
+     * @param name any name
+     * @param request what to report, as TIA Portal sends it
+     * @param trigger when to report it, as TIA Portal sends it
+     */
+    public long createBlockWatch(String name, byte[] request, byte[] trigger) throws IOException {
+        Connection c = require();
+        byte[] payload = Traces.watchPayload(c.sessionId(), name, request, trigger);
+        if (c.subscriptionContainerId() == 0) {
+            throw new S7CommPlusException("PLC did not provide a subscription container object");
+        }
+        synchronized (c) {
+            List<Long> created = new ArrayList<>();
+            try {
+                long job = createObjects(c, payload, 1, "Creation of the block watch").get(0);
+                created.add(job);
+                List<Long> ids = createObjects(c, Traces.watchSubscriptionPayload(c.subscriptionContainerId(), c.sessionId(), job, name),
+                        2, "Subscription to the block watch");
+                created.add(0, ids.get(0));
+                BlockWatch watch = new BlockWatch(job, ids.get(1), new java.util.concurrent.ConcurrentLinkedDeque<>());
+                blockWatches.put(ids.get(0), watch);
+                setVariable(c, job, Traces.JOB_ENABLED_CONFIGURED, new byte[] {0, DataType.BOOL, 1}, "Start of the block watch");
+                addBlockWatchCredit(c, watch);
+                return ids.get(0);
+            } catch (IOException | RuntimeException e) {
+                for (long id : created) {
+                    blockWatches.remove(id);
+                    try {
+                        if (c.connected()) {
+                            deleteObject(c, id, "Removal of the block watch");
+                        }
+                    } catch (IOException | RuntimeException later) {
+                        e.addSuppressed(later);
+                    }
+                }
+                throw e;
+            }
+        }
+    }
+
+    private BlockWatch blockWatch(long watchId) {
+        BlockWatch watch = blockWatches.get(watchId);
+        if (watch == null) {
+            throw new IllegalArgumentException(String.format("Unknown block watch 0x%X", watchId));
+        }
+        return watch;
+    }
+
+    /**
+     * Waits up to {@code timeoutMillis} for the PLC's next report on a block watch, and asks it for
+     * the one after, routing other notifications that arrive first to their subscriptions.
+     *
+     * @throws S7CommPlusException.TimeoutException when none arrives in time
+     */
+    public Traces.BlockWatchResult receiveBlockWatchResult(long watchId, int timeoutMillis) throws IOException {
+        Connection c = require();
+        BlockWatch watch = blockWatch(watchId);
+        long deadline = System.nanoTime() + timeoutMillis * 1_000_000L;
+        byte[] report;
+        while ((report = watch.frames().pollFirst()) == null) {
+            long remaining = (deadline - System.nanoTime()) / 1_000_000L;
+            if (remaining <= 0) {
+                throw new S7CommPlusException.TimeoutException("No block watch report within " + timeoutMillis + " ms");
+            }
+            byte[] frame = c.receiveNotification((int) remaining);
+            long id = Subscriptions.subscriptionId(frame);
+            if (!queueBlockWatchFrame(id, frame) && !routeDataFrame(c, id, frame) && alarmSubscriptions.contains(id)) {
+                queueAlarmFrame(frame);
+            }
+        }
+        Traces.BlockWatchResult result;
+        try {
+            result = Traces.watchResult(Notification.decode(new ByteReader(report)));
+        } catch (DecodeException e) {
+            throw new S7CommPlusException("Malformed block watch report: " + e.getMessage(), e);
+        }
+        addBlockWatchCredit(c, watch);
+        return result;
+    }
+
+    /** Stops a block watch and removes it from the PLC. */
+    public void deleteBlockWatch(long watchId) throws IOException {
+        Connection c = require();
+        BlockWatch watch = blockWatch(watchId);
+        blockWatches.remove(watchId);
+        try {
+            deleteObject(c, watchId, "Deletion of the subscription to the block watch");
+        } catch (IOException | RuntimeException e) {
+            try {
+                if (c.connected()) {
+                    deleteObject(c, watch.job(), "Deletion of the block watch");
+                }
+            } catch (IOException | RuntimeException later) {
+                e.addSuppressed(later);
+            }
+            throw e;
+        }
+        deleteObject(c, watch.job(), "Deletion of the block watch");
     }
 
     /** "RUN", "STOP" or "UNKNOWN", from an EXPLORE of theCPUexecUnit. */
@@ -1716,6 +2264,7 @@ public class Client implements AutoCloseable {
         alarmSubscriptions.clear();
         retiredAlarmSubscriptions.clear();
         alarmFrames.clear();
+        blockWatches.clear();
         if (connection != null) {
             connection.close();
             connection = null;

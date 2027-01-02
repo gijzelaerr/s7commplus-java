@@ -127,6 +127,21 @@ and `LocalTime`; DATE_AND_TIME, LDT and DTL to `LocalDateTime`; structs to `Map`
 After a download to the PLC, `refreshCachesIfProgramChanged()` rebrowses; `autoRefreshTags(true)`
 does so automatically when a name is unknown or a read fails.
 
+`tag.declared()` has what TIA Portal's block editor shows for a tag: `retain()`, `accessible()`,
+`writable()` and `visible()`.
+
+### Snapshots
+
+```java
+DataBlockSnapshot snapshot = client.takeSnapshot(1); // every value of DB1
+client.loadSnapshot(snapshot);                       // writes them back, over every value of the block
+client.resetToStartValues(1);
+```
+
+Loading and resetting need a connection with `new Connection.Options().sessionRole(1L)`. A CPU 1511-1 PN (V2.9.9) and
+a CPU 1512SP F-1 PN (V4.1.6) accept them so, a CPU 1211C (V4.7) does not. A part of a block that
+does not fit in one request is refused before anything is written.
+
 ### Program information
 
 ```java
@@ -134,7 +149,11 @@ List<Client.ProgramObject> dbs = client.listDatablocks();
 BlockProperties props = client.blockProperties("Motor");   // sizes, times, title, comment
 Comments comments = client.getComments();
 String text = comments.find("Motor.Speed", "en-US");       // TIA Portal comments, per language
+long rid = client.findBlock("Main", "OB");                 // also FB, FC, DB, SFB and SFC, or by number
+ProgramStructure structure = client.getProgramStructure(); // blocks and tag tables with their folders (experimental)
 ```
+
+`ProgramObject` and `BlockProperties` say with `blockType()` and `isFailsafe()` what kind of block it is.
 
 Comments and block interface descriptions arrive zlib-compressed against Siemens preset
 dictionaries. Those dictionaries come from thomas-v2/S7CommPlusDriver under the LGPL-3.0, so they
@@ -173,6 +192,16 @@ open. Other threads can use the connection during the wait.
 List<Alarms.Alarm> active = client.readAlarms(List.of(1033L)); // texts in en-US
 long alarmSub = client.createAlarmSubscription();
 Alarms.Notification event = client.receiveAlarmNotification(List.of(1033L), 5000);
+Alarms.HmiInfo info = active.get(0).hmi();                      // class, priority, producer
+```
+
+The PLC also holds the texts of every alarm it can raise, its text lists and the alarm classes:
+
+```java
+TextLists lists = client.getTextLists();                  // in every language of client.getLanguages()
+List<Alarms.Alarm> complete = client.readAlarms(List.of(1033L), lists); // fills in texts of text lists
+List<Alarms.ConfiguredAlarm> all = client.getAlarmTexts();
+List<Alarms.AlarmClass> classes = client.getAlarmClasses();
 ```
 
 ## CPU
@@ -183,7 +212,24 @@ PlcInfo.Identification id = client.readIdentification(); // I&M data, module nam
 Instant now = client.getPlcTime();
 client.setPlcTime(Instant.now());
 client.setPlcOperatingState(PlcInfo.STOP, 5000);          // and PlcInfo.RUN
+CpuUsage.CycleTime cycle = client.getCycleTime();
+CpuUsage.MemoryUsage memory = client.getMemoryUsage();
+CpuUsage.CommunicationLimits limits = client.getCommunicationLimits();
 ```
+
+## Traces and block watches
+
+Experimental: reading them was tested on PLCs without trace jobs, and installing them never on a PLC.
+
+```java
+List<Traces.Trace> traces = client.getTraces(true);             // trace jobs, with their recordings
+List<Traces.StoredTrace> stored = client.getStoredTraces(true); // measurements on the memory card
+```
+
+`createTrace`, `setTraceEnabled`, `deleteTrace` and `deleteStoredTrace` change the PLC's trace
+jobs. `createBlockWatch`, `receiveBlockWatchResult` and `deleteBlockWatch` report the values inside
+a running block, as "Monitoring on" does in TIA Portal. What a job records is in byte strings of an
+unpublished format, which you take from a trace that TIA Portal made or from a recording of it.
 
 ## Reconnecting
 

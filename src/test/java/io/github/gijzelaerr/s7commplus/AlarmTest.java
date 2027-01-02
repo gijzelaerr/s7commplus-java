@@ -100,12 +100,12 @@ class AlarmTest {
     void interpolatesAssociatedValuesAsPython() {
         List<Alarms.Blob> values = List.of(new Alarms.Blob(0x02000008L, unhex("40200000")), new Alarms.Blob(0x02000007L, unhex("fffffff9")),
                 new Alarms.Blob(0x02000001L, unhex("01")), new Alarms.Blob(0x0200003eL, unhex("0005000200680069")));
-        assertEquals("v= 2.50", Alarms.interpolate("v=@0%5.2f@", values));
-        assertEquals("-7 -7 -7", Alarms.interpolate("@1%d@ @1%x@ @1%s@", values));
-        assertEquals("True", Alarms.interpolate("@2%s@", values));
-        assertEquals("hi!", Alarms.interpolate("@3%s@!", values));
-        assertEquals("@9%d@", Alarms.interpolate("@9%d@", values));
-        assertEquals("2", Alarms.interpolate("@0%d@", values));
-        assertEquals("-7.000000", Alarms.interpolate("@1%f@", values));
+        assertEquals("v= 2.50", AlarmTextFiller.fill("v=@0%5.2f@", values, null, 0));
+        assertEquals("-7 fffffff9 -7", AlarmTextFiller.fill("@1%d@ @1%x@ @1%s@", values, null, 0));
+        assertEquals("True", AlarmTextFiller.fill("@2%s@", values, null, 0));
+        assertEquals("hi!", AlarmTextFiller.fill("@3%s@!", values, null, 0));
+        assertEquals("@9%d@", AlarmTextFiller.fill("@9%d@", values, null, 0));
+        assertEquals("2", AlarmTextFiller.fill("@0%d@", values, null, 0));
+        assertEquals("-7.000000", AlarmTextFiller.fill("@1%f@", values, null, 0));
     }
 }

@@ -4,13 +4,11 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collection;
-import java.util.IllegalFormatException;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.TreeMap;
-import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
 /**
@@ -46,7 +44,8 @@ public final class Alarms {
     static final long SUBSCRIPTION_DELAY_TIME = 1050;
 
     static final Pattern S7_1200_ORDER_NUMBER = Pattern.compile("(?:^|;)\\s*(?:6ES7|6AG1) 21\\d-");
-    private static final Pattern ASSOCIATED_VALUE_TOKEN = Pattern.compile("@(\\d+)(%[^@]+)@");
+    /** The language id of alarm texts that hold for every language. */
+    private static final long INVARIANT_LANGUAGE = 127;
 
     /** The texts of one alarm in one language (a Windows LCID, such as 1033 for US English). */
     public record AlarmText(long languageId, String infoText, String alarmText, List<String> additionalTexts) {
@@ -58,7 +57,76 @@ public final class Alarms {
     /** An alarm's current state: "coming", "going" or "unknown". */
     public record Alarm(long cpuAlarmId, long allStatesInfo, long domain, long messageType, long sequenceCounter, String name,
             String state, Long timestamp, Long acknowledgeTimestamp, byte[] hmiInfo, List<byte[]> associatedValues,
-            Map<Long, AlarmText> texts) {}
+            Map<Long, AlarmText> texts) {
+        /** {@code hmiInfo} decoded, or null when it is cut short or has an unknown layout. */
+        public HmiInfo hmi() {
+            return HmiInfo.decode(hmiInfo);
+        }
+    }
+
+    /**
+     * What an alarm tells a display, decoded from {@link Alarm#hmiInfo}. The fields after the
+     * priority are null when the PLC sends an older layout without them.
+     *
+     * @param syntaxId the layout: 256 up to the priority, 258 and more with every field
+     * @param version its version
+     * @param clientAlarmId the number TIA Portal gives the alarm
+     * @param priority its priority
+     * @param alarmClass the id of its class ({@link AlarmClass}), e.g. 34 for "No Acknowledgement"
+     * @param producer the kind of producer, e.g. 5 for a motion control alarm
+     * @param groupId its acknowledgement group
+     * @param flags of unknown meaning
+     */
+    public record HmiInfo(int syntaxId, int version, long clientAlarmId, int priority, Integer alarmClass, Integer producer,
+            Integer groupId, Integer flags) {
+        static HmiInfo decode(byte[] data) {
+            if (data.length < 9 || OracleKinds.u16(data, 0) < 256) {
+                return null;
+            }
+            int syntaxId = OracleKinds.u16(data, 0);
+            boolean all = syntaxId >= 258;
+            if (all && data.length < 17) {
+                return null;
+            }
+            return new HmiInfo(syntaxId, OracleKinds.u16(data, 2), OracleKinds.u32(data, 4), data[8] & 0xff,
+                    all ? OracleKinds.u16(data, 12) : null, all ? data[14] & 0xff : null, all ? data[15] & 0xff : null,
+                    all ? data[16] & 0xff : null);
+        }
+    }
+
+    /**
+     * An alarm the PLC can raise, with its texts in one language. Their tokens are not filled in.
+     *
+     * @param cpuAlarmId as {@link Alarm#cpuAlarmId}
+     * @param texts its texts
+     */
+    public record ConfiguredAlarm(long cpuAlarmId, AlarmText texts) {}
+
+    /**
+     * An alarm class of the TIA project.
+     *
+     * @param id the id alarms use for it ({@link HmiInfo#alarmClass})
+     * @param name its name
+     * @param priority its priority, or null when the PLC does not say
+     * @param acknowledge whether its alarms must be acknowledged, or null when the PLC does not say
+     * @param displayNames its display name by Windows LCID
+     * @param shortNames its short name by Windows LCID
+     */
+    public record AlarmClass(long id, String name, Long priority, Boolean acknowledge, Map<Long, String> displayNames,
+            Map<Long, String> shortNames) {
+        public AlarmClass {
+            displayNames = java.util.Collections.unmodifiableMap(new LinkedHashMap<>(displayNames));
+            shortNames = java.util.Collections.unmodifiableMap(new LinkedHashMap<>(shortNames));
+        }
+
+        AlarmClass mergedWith(AlarmClass later) {
+            Map<Long, String> display = new LinkedHashMap<>(displayNames);
+            display.putAll(later.displayNames);
+            Map<Long, String> shorts = new LinkedHashMap<>(shortNames);
+            shorts.putAll(later.shortNames);
+            return new AlarmClass(id, later.name, later.priority, later.acknowledge, display, shorts);
+        }
+    }
 
     /** An alarm notification. */
     public record Notification(long subscriptionId, int creditTick, long sequenceNumber, int subscriptionChangeCounter,
@@ -443,49 +511,7 @@ public final class Alarms {
         return null;
     }
 
-    /** Replaces {@code @<index><format>@} tokens with the associated values, as Python's {@code %}. */
-    static String interpolate(String text, List<Blob> values) {
-        Matcher m = ASSOCIATED_VALUE_TOKEN.matcher(text);
-        StringBuilder out = new StringBuilder();
-        while (m.find()) {
-            String replacement = m.group(0);
-            int index;
-            try {
-                index = Integer.parseInt(m.group(1));
-            } catch (NumberFormatException e) {
-                index = Integer.MAX_VALUE;
-            }
-            if (index < values.size()) {
-                Object value = associatedValue(values.get(index));
-                if (value != null) {
-                    try {
-                        Object arg = value instanceof Boolean ? ((Boolean) value ? "True" : "False") : value;
-                        String format = m.group(2);
-                        if (format.endsWith("d") || format.endsWith("i")) {
-                            format = format.substring(0, format.length() - 1) + "d";
-                            if (arg instanceof Double) {
-                                arg = (long) (double) (Double) arg;
-                            }
-                        } else if (format.matches(".*[eEfFgG]") && arg instanceof Long) {
-                            arg = (double) (Long) arg;
-                        }
-                        if (format.matches(".*[xXo]") && arg instanceof Long && (Long) arg < 0) {
-                            replacement = "-" + String.format(java.util.Locale.ROOT, format, -(Long) arg); // as Python
-                        } else {
-                            replacement = String.format(java.util.Locale.ROOT, format, arg);
-                        }
-                    } catch (IllegalFormatException e) {
-                        replacement = m.group(0);
-                    }
-                }
-            }
-            m.appendReplacement(out, Matcher.quoteReplacement(replacement));
-        }
-        m.appendTail(out);
-        return out.toString();
-    }
-
-    private static Map<Long, AlarmText> texts(Object value, Set<Long> languages, List<Blob> associated) {
+    private static Map<Long, AlarmText> texts(Object value, Set<Long> languages, List<Blob> associated, TextLists lists) {
         Map<Long, Map<Long, String>> grouped = new LinkedHashMap<>();
         if (!(value instanceof Map)) {
             return Map.of();
@@ -495,22 +521,26 @@ public final class Alarms {
                 continue;
             }
             long key = (Long) e.getKey();
-            long language = key >>> 16;
-            long textId = key & 0xffff;
-            if (languages != null && !languages.contains(language)) {
-                continue;
+            grouped.computeIfAbsent(key >>> 16, k -> new TreeMap<>())
+                    .put(key & 0xffff, new String(((Blob) e.getValue()).value(), StandardCharsets.UTF_8));
+        }
+        Map<Long, String> invariant = grouped.get(INVARIANT_LANGUAGE);
+        if (lists != null && invariant != null) { // only text lists translate the texts for every language
+            for (long language : lists.languages()) {
+                grouped.putIfAbsent(language, invariant);
             }
-            String text = new String(((Blob) e.getValue()).value(), StandardCharsets.UTF_8);
-            grouped.computeIfAbsent(language, k -> new TreeMap<>()).put(textId, interpolate(text, associated));
         }
         Map<Long, AlarmText> result = new LinkedHashMap<>();
         for (Map.Entry<Long, Map<Long, String>> e : grouped.entrySet()) {
-            List<String> additional = new ArrayList<>();
-            for (long i = 3; i < 12; i++) {
-                additional.add(e.getValue().getOrDefault(i, ""));
+            long language = e.getKey();
+            if (languages != null && !languages.contains(language)) {
+                continue;
             }
-            result.put(e.getKey(), new AlarmText(e.getKey(), e.getValue().getOrDefault(1L, ""), e.getValue().getOrDefault(2L, ""),
-                    additional));
+            List<String> filled = new ArrayList<>();
+            for (long id = 1; id < 12; id++) {
+                filled.add(AlarmTextFiller.fill(e.getValue().getOrDefault(id, ""), associated, lists, language));
+            }
+            result.put(language, new AlarmText(language, filled.get(0), filled.get(1), filled.subList(2, filled.size())));
         }
         return result;
     }
@@ -528,7 +558,7 @@ public final class Alarms {
         return 0;
     }
 
-    private static Alarm alarm(Obj obj, Set<Long> languages) {
+    private static Alarm alarm(Obj obj, Set<Long> languages, TextLists lists) {
         Map<Long, Object> attrs = obj.attributes();
         long stateId = attrs.containsKey(ALARM_DAI_COMING) ? ALARM_DAI_COMING : ALARM_DAI_GOING;
         Object stateValue = attrs.get(stateId);
@@ -562,15 +592,15 @@ public final class Alarms {
                 number(attrs.get(ALARM_DAI_DOMAIN)), number(attrs.get(ALARM_DAI_MESSAGE_TYPE)),
                 number(attrs.get(ALARM_DAI_SEQUENCE_COUNTER)), name == null ? "" : name.toString(), stateName, timestamp, acknowledge,
                 hmi instanceof Blob ? ((Blob) hmi).value() : new byte[0], List.copyOf(associatedValues),
-                texts(attrs.get(ALARM_DAI_TEXTS), languages, associated));
+                texts(attrs.get(ALARM_DAI_TEXTS), languages, associated, lists));
     }
 
-    private static List<Alarm> alarms(List<Obj> objects, Collection<Long> languageIds) {
+    private static List<Alarm> alarms(List<Obj> objects, Collection<Long> languageIds, TextLists lists) {
         Set<Long> languages = languageIds == null ? null : Set.copyOf(languageIds);
         List<Alarm> result = new ArrayList<>();
         for (Obj obj : objects) {
             if (obj.classId() == ALARM_DAI_CLASS_RID) {
-                result.add(alarm(obj, languages));
+                result.add(alarm(obj, languages, lists));
             }
         }
         return result;
@@ -578,6 +608,12 @@ public final class Alarms {
 
     /** The alarms of an alarm EXPLORE reply, with texts in {@code languageIds} (all when null). */
     public static List<Alarm> parseExplore(byte[] reply, Collection<Long> languageIds) throws S7CommPlusException {
+        return parseExplore(reply, languageIds, null);
+    }
+
+    /** {@link #parseExplore(byte[], Collection)} that also fills in the texts of text lists, unless {@code lists} is null. */
+    public static List<Alarm> parseExplore(byte[] reply, Collection<Long> languageIds, TextLists lists)
+            throws S7CommPlusException {
         int offset = Replies.checkReturnValue(reply, "Alarm browse");
         try {
             Cursor in = new Cursor(reply, offset);
@@ -588,7 +624,7 @@ public final class Alarms {
             while (in.offset < reply.length && (reply[in.offset] & 0xff) != 0xa1) {
                 in.vlq(); // the IntegrityId of V2+ replies
             }
-            return alarms(objects(in), languageIds);
+            return alarms(objects(in), languageIds, lists);
         } catch (DecodeException | RuntimeException e) {
             throw new S7CommPlusException("Alarm browse response is truncated or malformed: " + e.getMessage(), e);
         }
@@ -596,6 +632,12 @@ public final class Alarms {
 
     /** An alarm notification (from its opcode on). */
     public static Notification parseNotification(byte[] data, Collection<Long> languageIds) throws S7CommPlusException {
+        return parseNotification(data, languageIds, null);
+    }
+
+    /** {@link #parseNotification(byte[], Collection)} that also fills in the texts of text lists, unless {@code lists} is null. */
+    public static Notification parseNotification(byte[] data, Collection<Long> languageIds, TextLists lists)
+            throws S7CommPlusException {
         try {
             Cursor in = new Cursor(data, 0);
             if (in.u8() != Protocol.OPCODE_NOTIFICATION) {
@@ -626,7 +668,7 @@ public final class Alarms {
                 if (rv != 0x81) {
                     throw DecodeException.invalid(String.format("unsupported alarm notification return value 0x%x", rv));
                 }
-                alarms = alarms(objects(in), languageIds);
+                alarms = alarms(objects(in), languageIds, lists);
                 if (subscriptionId == 0) {
                     subscriptionId = alarmSubscriptionId;
                 }
