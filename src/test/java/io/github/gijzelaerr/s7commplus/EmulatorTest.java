@@ -1339,6 +1339,31 @@ class EmulatorTest {
         }
     }
 
+    @ParameterizedTest
+    @ValueSource(booleans = {false, true})
+    void tlsNeedsAWayToCheckTheCertificate(boolean bouncyCastle) throws Exception {
+        try (Emulator emulator = new Emulator("--version", "2", "--tls"); Client client = new Client()) {
+            client.connect("127.0.0.1", emulator.port, emulator.options(bouncyCastle));
+            byte[] fingerprint = client.peerCertificateFingerprint();
+            Connection.Options unchecked = new Connection.Options().timeout(5000).tls(new TlsOptions().bouncyCastle(bouncyCastle));
+            IllegalArgumentException e = assertThrows(IllegalArgumentException.class,
+                    () -> client.connect("127.0.0.1", emulator.port, unchecked));
+            assertTrue(e.getMessage().contains("allowUntrustedCertificate"), e.getMessage());
+            assertTrue(client.connected(), "the refused options leave the session open");
+            try (Connection direct = new Connection("127.0.0.1", emulator.port, IsoTcpTransport.ConnectionType.HMI)) {
+                assertThrows(IllegalArgumentException.class, () -> direct.connect(unchecked));
+            }
+            client.connect("127.0.0.1", emulator.port, new Connection.Options().timeout(5000)
+                    .tls(new TlsOptions().bouncyCastle(bouncyCastle).allowUntrustedCertificate(true)));
+            assertArrayEquals(fingerprint, client.peerCertificateFingerprint());
+            // a pin is checked whatever else is allowed
+            S7CommPlusException wrong = assertThrows(S7CommPlusException.class, () -> client.connect("127.0.0.1", emulator.port,
+                    new Connection.Options().timeout(5000).tls(new TlsOptions().bouncyCastle(bouncyCastle)
+                            .allowUntrustedCertificate(true).pinnedFingerprint("00".repeat(32)))));
+            assertTrue(wrong.getMessage().contains("fingerprint"), wrong.getMessage());
+        }
+    }
+
     @Test
     void certificateNamesMatchAsPythonsSslDoes() {
         assertTrue(TlsLink.dnsMatches("plc1.example.com", "PLC1.example.com."));

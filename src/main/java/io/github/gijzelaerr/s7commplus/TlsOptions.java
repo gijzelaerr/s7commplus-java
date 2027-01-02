@@ -3,15 +3,17 @@ package io.github.gijzelaerr.s7commplus;
 import java.nio.file.Path;
 
 /**
- * TLS settings. As in s7commplus, without a CA and without a pinned fingerprint the PLC's
- * certificate is not verified (PLCs present self-signed certificates); pin it with {@link
- * #pinnedFingerprint(String)} or verify it with {@link #caCertificates(Path)}.
+ * TLS settings. They must say how to check the PLC's certificate: verify it with {@link
+ * #caCertificates(Path)}, pin it with {@link #pinnedFingerprint(String)} (PLCs often present
+ * self-signed certificates), or accept any with {@link #allowUntrustedCertificate(boolean)}.
+ * Without one of the three, connecting throws an {@link IllegalArgumentException}.
  */
 public final class TlsOptions {
     Path caCertificates;
     Path clientCertificate;
     Path clientKey;
     byte[] pinnedFingerprint;
+    boolean allowUntrustedCertificate;
     Boolean bouncyCastle;
 
     /**
@@ -38,6 +40,23 @@ public final class TlsOptions {
         }
         pinnedFingerprint = digest;
         return this;
+    }
+
+    /**
+     * Accepts any certificate when neither a CA nor a fingerprint is given. The session is then
+     * encrypted, but someone on the network can pose as the PLC and read the password.
+     */
+    public TlsOptions allowUntrustedCertificate(boolean allow) {
+        allowUntrustedCertificate = allow;
+        return this;
+    }
+
+    /** Throws unless the options say how to check the PLC's certificate. */
+    void validate() {
+        if (caCertificates == null && pinnedFingerprint == null && !allowUntrustedCertificate) {
+            throw new IllegalArgumentException("TLS needs a way to check the PLC's certificate: set caCertificates or "
+                    + "pinnedFingerprint, or allowUntrustedCertificate to accept any certificate");
+        }
     }
 
     /**

@@ -21,7 +21,7 @@ The client picks the session type from what the PLC offers:
 | PLC firmware | Session |
 | --- | --- |
 | S7-1200 before V4.3, S7-1500 before V2.9 | V1 with the SessionKey handshake (frames sealed with HMAC-SHA256) |
-| S7-1200 from V4.3, S7-1500 from V2.9 | TLS 1.3 (V2/V3), when you pass `TlsOptions` |
+| S7-1200 from V4.3, S7-1500 from V2.9 | TLS 1.3 (V2/V3), when you pass `TlsOptions` that check the certificate |
 
 `Connection.Options` sets timeouts and TLS:
 
@@ -49,10 +49,14 @@ client.connect("192.168.1.10", 102, new Connection.Options().tls(tls));
 
 The certificate must chain to that CA and name the host or IP address given to `connect`.
 
-Without a CA or a pinned fingerprint the PLC's certificate is not verified, as in s7commplus
-(PLCs present self-signed certificates). Pin it instead with
-`new TlsOptions().pinnedFingerprint(hex)`; `client.peerCertificateFingerprint()` returns the
-fingerprint of the certificate the PLC presented on a first, trusted connection.
+PLCs often present self-signed certificates. Pin such a one with
+`new TlsOptions().pinnedFingerprint(hex)`. To read its fingerprint, connect once on a network you
+trust with `new TlsOptions().allowUntrustedCertificate(true)`;
+`HexFormat.of().formatHex(client.peerCertificateFingerprint())` gives the hex to pin.
+
+Without a CA or a pinned fingerprint `connect` throws an `IllegalArgumentException` before it sends
+anything. `allowUntrustedCertificate(true)` accepts any certificate: the session is then encrypted,
+but someone on the network can pose as the PLC and read the password.
 `TlsOptions.clientCertificate(cert, key)` adds a client certificate.
 
 ### Passwords

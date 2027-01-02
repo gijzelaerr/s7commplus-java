@@ -188,7 +188,7 @@ final class TlsLink implements SecureLink {
             throw new GeneralSecurityException("No X.509 trust manager");
         }
         if (options.pinnedFingerprint == null) {
-            LOG.warning("TLS without a CA or a pinned fingerprint: the PLC certificate is not verified");
+            LOG.warning("The PLC's TLS certificate is not checked (allowUntrustedCertificate)");
         }
         return new AcceptingTrustManager();
     }
