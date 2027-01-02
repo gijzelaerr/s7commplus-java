@@ -287,6 +287,9 @@ public final class Connection implements AutoCloseable {
 
     /** Opens the session. */
     public void connect(Options options) throws IOException {
+        if (options.tls != null) {
+            options.tls.validate();
+        }
         sessionRole = options.sessionRole;
         requestTimeout = options.requestTimeoutMillis != null ? options.requestTimeoutMillis : options.timeoutMillis;
         exploreTimeout = options.exploreTimeoutMillis;

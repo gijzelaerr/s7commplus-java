@@ -99,6 +99,9 @@ public class Client implements AutoCloseable {
     }
 
     private void establish(ConnectParams p) throws IOException {
+        if (p.options().tls != null) {
+            p.options().tls.validate(); // before the current session is closed
+        }
         close();
         params = p;
         open(p);
