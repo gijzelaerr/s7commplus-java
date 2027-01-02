@@ -182,7 +182,7 @@ final class OracleKinds {
             case "reassemble":
                 return reassemble(data);
             default:
-                return null;
+                return OracleProgram.answer(kind, data);
         }
     }
 

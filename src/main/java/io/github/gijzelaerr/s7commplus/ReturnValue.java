@@ -10,7 +10,9 @@ public record ReturnValue(long raw, boolean failed, int generic, int source, lon
     public static final int SESSION_PRE_LEGITIMIZED = 17;
     public static final int SERVICE_EXECUTED_WITH_PARTIAL_ERROR = 19;
     public static final int SERVICE_SESSION_DELEGITIMATED = 22;
+    public static final int SERVICE_OBJECT_NOT_FOUND = -12;
     public static final int SERVICE_ACCESS_DENIED = -100;
+    public static final int SERVICE_NOT_ALLOWED = -107;
     public static final int SERVICE_TOO_MANY_SESSIONS = -113;
     public static final int SERVICE_SESSION_DELEGITIMATED_LEGACY = -118;
     public static final int SERVICE_TLS_ONLY = -520;

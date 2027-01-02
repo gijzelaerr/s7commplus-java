@@ -181,8 +181,28 @@ public final class Requests {
 
     /** GetVarSubstreamed of one address of an object (s7commplus {@code _build_get_var_substreamed_payload}). */
     public static byte[] getVarSubstreamedPayload(long objectId, long address) {
-        return new ByteWriter().u32(objectId).bytes(0x20, DataType.UDINT, 0x01).vlqU32(address)
-                .bytes(objectQualifier(0, Protocol.V2)).u16(1).u32(0).toByteArray();
+        return getVarSubstreamedPayload(objectId, List.of(address));
+    }
+
+    private static ByteWriter substreamedAddress(long objectId, List<Long> address) {
+        ByteWriter out = new ByteWriter().u32(objectId).bytes(0x20, DataType.UDINT).vlqU32(address.size());
+        for (long id : address) {
+            out.vlqU32(id);
+        }
+        return out.bytes(objectQualifier(0, Protocol.V2)).u16(1);
+    }
+
+    /**
+     * {@link #getVarSubstreamedPayload(long, long)} of an address that goes on below the variable,
+     * as TIA Portal reads the values of a data block.
+     */
+    public static byte[] getVarSubstreamedPayload(long objectId, List<Long> address) {
+        return substreamedAddress(objectId, address).u32(0).toByteArray();
+    }
+
+    /** SetVarSubstreamed of an encoded value to such an address (s7commplus {@code _build_set_var_substreamed_payload}). */
+    public static byte[] setVarSubstreamedPayload(long objectId, List<Long> address, byte[] value) {
+        return substreamedAddress(objectId, address).bytes(value).u32(0).toByteArray();
     }
 
     /** SetVariable of an encoded value to an address of an object (s7commplus {@code _build_set_variable_payload}). */

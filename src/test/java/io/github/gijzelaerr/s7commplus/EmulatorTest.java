@@ -395,6 +395,23 @@ class EmulatorTest {
         }
     }
 
+    /** The lines that a script of integration/ prints about an emulator. */
+    private static List<String> output(String script, Emulator emulator, String... arguments) throws Exception {
+        List<String> command = new ArrayList<>(List.of(System.getenv().getOrDefault("S7COMMPLUS_PYTHON", "python3"),
+                Path.of("integration", script).toString(), Integer.toString(emulator.port)));
+        command.addAll(List.of(arguments));
+        Process process = new ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.INHERIT).start();
+        List<String> lines = new ArrayList<>();
+        try (BufferedReader out = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
+            for (String line = out.readLine(); line != null; line = out.readLine()) {
+                lines.add(line);
+            }
+        }
+        assertTrue(process.waitFor(60, TimeUnit.SECONDS));
+        assertEquals(0, process.exitValue(), script + " failed");
+        return lines;
+    }
+
     @Test
     void blockPropertiesMatchPython() throws Exception {
         try (Emulator emulator = new Emulator("--browse"); Client client = emulator.connect()) {
@@ -403,18 +420,7 @@ class EmulatorTest {
                 ours.addAll(BlockPropertiesTest.lines(client.blockProperties(number)));
                 ours.add("");
             }
-            Process process = new ProcessBuilder(System.getenv().getOrDefault("S7COMMPLUS_PYTHON", "python3"),
-                    Path.of("integration", "block_props.py").toString(), Integer.toString(emulator.port), "1", "6", "41")
-                    .redirectError(ProcessBuilder.Redirect.INHERIT).start();
-            List<String> theirs = new ArrayList<>();
-            try (BufferedReader out = new BufferedReader(new InputStreamReader(process.getInputStream(), StandardCharsets.UTF_8))) {
-                for (String line = out.readLine(); line != null; line = out.readLine()) {
-                    theirs.add(line);
-                }
-            }
-            assertTrue(process.waitFor(60, TimeUnit.SECONDS));
-            assertEquals(0, process.exitValue(), "block_props.py failed");
-            assertEquals(theirs, ours);
+            assertEquals(output("block_props.py", emulator, "1", "6", "41"), ours);
             assertTrue(ours.contains("number\t6"), ours.toString());
 
             String name = client.listDatablocks().get(0).name();
@@ -424,6 +430,247 @@ class EmulatorTest {
             assertThrows(IllegalArgumentException.class, () -> client.blockProperties(0));
             assertThrows(IllegalArgumentException.class, () -> client.blockProperties(1, "UDT"));
             assertThrows(S7CommPlusException.ReturnValueException.class, () -> client.blockProperties(999));
+        }
+    }
+
+    private static String row(Object... fields) {
+        List<String> out = new ArrayList<>();
+        for (Object field : fields) {
+            if (field instanceof byte[] bytes) {
+                out.add(bytes.length == 0 ? "-" : HexFormat.of().formatHex(bytes));
+            } else if (field instanceof Boolean b) {
+                out.add(b ? "yes" : "no");
+            } else {
+                out.add(field == null ? "-" : field.toString().replace("\\", "\\\\").replace("\t", "\\t")
+                        .replace("\n", "\\n").replace("\r", "\\r"));
+            }
+        }
+        return String.join("\t", out);
+    }
+
+    private static String hexNumber(long value) {
+        return "0x" + Long.toHexString(value).toUpperCase(java.util.Locale.ROOT);
+    }
+
+    private static void field(List<String> out, String name, Object value) {
+        if (value != null) {
+            out.add(name + " " + (value instanceof java.time.Duration d ? d.toNanos() : value));
+        }
+    }
+
+    private static void area(List<String> out, String name, CpuUsage.MemoryArea area) {
+        if (area != null) {
+            out.add(name + " " + area.total() + " " + area.used());
+        }
+    }
+
+    private static void textLists(List<String> out, TextLists lists) {
+        lists.names().forEach((name, number) -> out.add(row("name", name, number)));
+        for (TextLists.TextList list : lists.lists()) {
+            list.texts().forEach((value, text) -> out.add(row(list.number(), list.languageId(), value, text)));
+        }
+    }
+
+    /** The lines of integration/program_info.py. */
+    private static List<String> programInfo(Client client) throws IOException {
+        List<String> out = new ArrayList<>();
+        out.add("[languages]");
+        client.getLanguages().forEach(language -> out.add(language.toString()));
+        out.add("[text-lists]");
+        textLists(out, client.getTextLists());
+        out.add("[text-lists 1033]");
+        textLists(out, client.getTextLists(List.of(1033L)));
+        out.add("[alarm-texts]");
+        for (Alarms.ConfiguredAlarm alarm : client.getAlarmTexts()) {
+            List<String> texts = new ArrayList<>(List.of(alarm.texts().infoText(), alarm.texts().alarmText()));
+            texts.addAll(alarm.texts().additionalTexts());
+            for (int i = 0; i < texts.size(); i++) {
+                if (!texts.get(i).isEmpty()) {
+                    out.add(row(Long.toUnsignedString(alarm.cpuAlarmId()), alarm.texts().languageId(),
+                            i == 0 ? "info" : i == 1 ? "alarm" : "additional" + (i - 1), texts.get(i)));
+                }
+            }
+        }
+        out.add("[alarm-classes]");
+        for (Alarms.AlarmClass c : client.getAlarmClasses()) {
+            out.add(row("class", c.id(), c.name(), c.priority(), c.acknowledge()));
+            c.displayNames().forEach((language, text) -> out.add(row("display-name", c.id(), language, text)));
+            c.shortNames().forEach((language, text) -> out.add(row("short-name", c.id(), language, text)));
+        }
+        out.add("[limits]");
+        CpuUsage.CommunicationLimits limits = client.getCommunicationLimits();
+        field(out, "tags-per-read", limits.tagsPerRead());
+        field(out, "tags-per-write", limits.tagsPerWrite());
+        field(out, "subscriptions", limits.subscriptions());
+        field(out, "subscriptions-free", limits.subscriptionsFree());
+        field(out, "subscribed-tags", limits.subscribedTags());
+        field(out, "subscribed-tags-free", limits.subscribedTagsFree());
+        field(out, "subscription-memory", limits.subscriptionMemory());
+        field(out, "subscription-memory-free", limits.subscriptionMemoryFree());
+        out.add("[cycle-time]");
+        CpuUsage.CycleTime cycle = client.getCycleTime();
+        field(out, "current", cycle.current());
+        field(out, "shortest", cycle.shortest());
+        field(out, "longest", cycle.longest());
+        field(out, "minimum", cycle.minimum());
+        field(out, "monitoring", cycle.monitoring());
+        out.add("[memory-usage]");
+        CpuUsage.MemoryUsage memory = client.getMemoryUsage();
+        area(out, "load", memory.load());
+        area(out, "work", memory.work());
+        area(out, "code", memory.code());
+        area(out, "data", memory.data());
+        area(out, "retain", memory.retain());
+        out.add("[program-structure]");
+        ProgramStructure structure = client.getProgramStructure();
+        for (ProgramStructure.Block b : structure.blocks()) {
+            out.add(row("block", b.relationId(), b.blockType(), b.number(), b.name(), b.subtype(), b.language(), b.modified(),
+                    String.join("/", b.folder())));
+        }
+        for (ProgramStructure.TagTable table : structure.tagTables()) {
+            out.add(row("tag-table", table.name(), table.modified(), String.join("/", table.folder())));
+        }
+        out.add("[tag-details]");
+        for (Tag tag : client.browse()) {
+            Tag.DeclaredFlags flags = tag.declared();
+            out.add(row(tag.name(), flags.retain(), flags.accessible(), flags.writable(), flags.visible()));
+        }
+        out.add("[snapshot 1]");
+        DataBlockSnapshot snapshot = client.takeSnapshot(1);
+        out.add("type-info " + hexNumber(snapshot.typeInfoRid()));
+        out.add("layout-stamp " + hexNumber(snapshot.layoutStamp()));
+        out.add("classic " + row((Object) snapshot.classic()));
+        out.add("retain " + row((Object) snapshot.retain()));
+        out.add("volatile " + row((Object) snapshot.volatileValues()));
+        out.add("[stored-traces]");
+        for (Traces.StoredTrace t : client.getStoredTraces(true)) {
+            out.add(row(hexNumber(t.objectId()), t.name(), t.activated(), t.saved(), t.sequenceNumber(), t.bufferSize(),
+                    t.request(), t.trigger(), t.interpretation(), t.samples()));
+        }
+        out.add("[traces]");
+        assertEquals(List.of(), client.getTraces(true));
+        out.add("[alarm-messages]");
+        return out;
+    }
+
+    @Test
+    void programAndCpuMatchPython() throws Exception {
+        try (Emulator emulator = new Emulator("--browse"); Client client = emulator.connect()) {
+            List<String> theirs = output("program_info.py", emulator);
+            for (String part : List.of("languages", "text-lists", "alarm-texts", "limits", "program-structure", "stored-traces")) {
+                assertFalse(theirs.get(theirs.indexOf("[" + part + "]") + 1).startsWith("["), "the emulator has no " + part);
+            }
+            assertEquals(theirs, programInfo(client));
+            TextLists lists = client.getTextLists();
+            assertEquals(List.of(), client.readAlarms(null, lists));
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Kind.class)
+    void programAndCpuOnEverySession(Kind kind) throws Exception {
+        List<String> plain;
+        try (Emulator emulator = Kind.PLAIN.emulator(); Client client = emulator.connect()) {
+            plain = programInfo(client);
+        }
+        try (Emulator emulator = kind.emulator(); Client client = emulator.connect()) {
+            assertEquals(plain, programInfo(client));
+            traceJob(client);
+        }
+    }
+
+    private static void traceJob(Client client) throws IOException {
+        byte[] request = {1};
+        byte[] trigger = {2};
+        byte[] interpretation = {3};
+        long id = client.createTrace(new Traces.Job("Motor", request, trigger, interpretation, 300));
+        client.setTraceEnabled(id, false);
+        assertEquals(false, client.getTraces(false).get(0).enabled());
+        client.setTraceEnabled(id, true);
+        Traces.Trace trace = client.getTraces(true).get(0);
+        assertEquals(id, trace.objectId());
+        assertEquals("Motor", trace.name());
+        assertTrue(trace.enabled() && trace.permanent() && trace.completed());
+        assertEquals(300, trace.bufferSize());
+        assertArrayEquals(request, trace.request());
+        assertArrayEquals(trigger, trace.trigger());
+        assertArrayEquals(interpretation, trace.interpretation());
+        assertArrayEquals(new byte[] {0, 1, 2, 3}, trace.samples());
+        assertTrue(assertThrows(S7CommPlusException.class, () -> client.deleteTrace(1)).getMessage().contains("has no trace"));
+        assertThrows(S7CommPlusException.class, () -> client.deleteStoredTrace(id));
+        client.deleteTrace(id);
+        assertEquals(List.of(), client.getTraces(false));
+        client.deleteStoredTrace(0x71000002L);
+        assertEquals(List.of(), client.getStoredTraces(false));
+        assertThrows(IllegalArgumentException.class,
+                () -> client.createTrace(new Traces.Job("Motor", request, new byte[0], interpretation, 300)));
+    }
+
+    @ParameterizedTest
+    @EnumSource(Kind.class)
+    void blockWatchReports(Kind kind) throws Exception {
+        try (Emulator emulator = kind.emulator(); Client client = emulator.connect()) {
+            long id = client.createBlockWatch("Watch", new byte[] {1}, new byte[] {2});
+            long tags = subscribeToCount(client);
+            for (int number = 1; number <= 2; number++) {
+                Traces.BlockWatchResult result = client.receiveBlockWatchResult(id, 5000);
+                assertEquals(number, result.sequenceNumber());
+                assertEquals(true, result.enabled());
+                assertEquals("800000010000000200000000", HexFormat.of().formatHex(result.data()));
+                assertEquals(new Traces.WatchPoint(1, true), result.watchPoint(0));
+                assertEquals(new Traces.WatchPoint(2, false), result.watchPoint(4));
+                assertEquals(new Traces.WatchPoint(0, null), result.watchPoint(8));
+                assertThrows(IndexOutOfBoundsException.class, () -> result.watchPoint(9));
+            }
+            // A report that arrives while another subscription is waited for is kept.
+            client.writeValue("DB6.count", 7);
+            client.receiveSubscriptionNotification(tags, 5000);
+            assertEquals(3, client.receiveBlockWatchResult(id, 5000).sequenceNumber());
+            client.deleteBlockWatch(id);
+            assertThrows(IllegalArgumentException.class, () -> client.receiveBlockWatchResult(id, 10));
+            client.deleteSubscription(tags);
+            assertEquals(4, client.dbRead(1, 0, 4).length);
+        }
+    }
+
+    @ParameterizedTest
+    @EnumSource(Kind.class)
+    void snapshotsLoadWithSessionRole1(Kind kind) throws Exception {
+        try (Emulator emulator = kind.emulator(); Client client = emulator.connect(); Client engineering = new Client()) {
+            DataBlockSnapshot snapshot = client.takeSnapshot(1);
+            byte[] before = client.dbRead(1, 0, 16);
+            client.dbWrite(1, 0, new byte[] {(byte) 0xa1, (byte) 0xa2});
+            byte[] changed = client.dbRead(1, 0, 16);
+            String refused = assertThrows(S7CommPlusException.class, () -> client.loadSnapshot(snapshot)).getMessage();
+            assertTrue(refused.contains("session role 1"), refused);
+
+            engineering.connect("127.0.0.1", emulator.port, emulator.options(null).sessionRole(1L), null, "");
+            DataBlockSnapshot other = new DataBlockSnapshot(1, snapshot.typeInfoRid(), 1, snapshot.classic(), snapshot.retain(),
+                    snapshot.volatileValues());
+            assertThrows(S7CommPlusException.class, () -> engineering.loadSnapshot(other));
+            DataBlockSnapshot large = new DataBlockSnapshot(1, snapshot.typeInfoRid(), snapshot.layoutStamp(), new byte[2000],
+                    snapshot.retain(), snapshot.volatileValues());
+            assertThrows(IllegalArgumentException.class, () -> engineering.loadSnapshot(large));
+            assertArrayEquals(changed, client.dbRead(1, 0, 16));
+            engineering.loadSnapshot(snapshot);
+            assertArrayEquals(before, client.dbRead(1, 0, 16));
+            engineering.resetToStartValues(1);
+            engineering.loadSnapshot(snapshot);
+            assertArrayEquals(before, client.dbRead(1, 0, 16));
+        }
+    }
+
+    @Test
+    void findsBlocks() throws Exception {
+        try (Emulator emulator = new Emulator("--browse"); Client client = emulator.connect()) {
+            Client.ProgramObject block = client.listDatablocks().get(0);
+            assertEquals("DB", block.blockType());
+            assertFalse(block.isFailsafe());
+            assertEquals(block.rid(), client.findBlock(block.name(), "DB"));
+            assertEquals(0x8a0e0006L, client.findBlock(6, "DB"));
+            assertThrows(S7CommPlusException.class, () -> client.findBlock("NoSuchBlock", "FB"));
+            assertThrows(IllegalArgumentException.class, () -> client.findBlock("Main", "UDT"));
+            assertThrows(IllegalArgumentException.class, () -> client.findBlock(0, "DB"));
         }
     }
 
@@ -566,9 +813,20 @@ class EmulatorTest {
     @Test
     void refreshCachesWhenTheProgramChanges() throws Exception {
         try (Emulator emulator = new Emulator("--browse"); Client client = emulator.connect()) {
+            assertTrue(client.refreshCachesIfProgramChanged()); // without a catalog it browses one
+            assertFalse(client.refreshCachesIfProgramChanged());
+            emulator.command("add-db 9 16");
+            assertTrue(client.refreshCachesIfProgramChanged());
+            assertFalse(client.refreshCachesIfProgramChanged());
+        }
+    }
+
+    @Test
+    void refreshCachesWithoutTypeInfoTimes() throws Exception {
+        try (Emulator emulator = new Emulator("--browse", "--no-type-times"); Client client = emulator.connect()) {
             // without a catalog it browses one
             assertTrue(client.refreshCachesIfProgramChanged());
-            // the emulator does not answer the EXPLORE of a type-info object's time, which counts as
+            // an unanswered EXPLORE of a type-info object's time counts as
             // a change once for each of DB6 and DB41; then they are checked by the block list only
             assertTrue(client.refreshCachesIfProgramChanged());
             assertTrue(client.refreshCachesIfProgramChanged());
@@ -583,7 +841,7 @@ class EmulatorTest {
 
     @Test
     void autoRefreshTagsChecksOnAnUnknownName() throws Exception {
-        try (Emulator emulator = new Emulator("--browse"); Client client = emulator.connect()) {
+        try (Emulator emulator = new Emulator("--browse", "--no-type-times"); Client client = emulator.connect()) {
             while (client.refreshCachesIfProgramChanged()) {
                 // settle the type-info objects the emulator does not answer
             }
@@ -903,7 +1161,9 @@ class EmulatorTest {
 
     /** A plain, a SessionKey and a TLS session, the last on the JDK's TLS and on BouncyCastle's. */
     enum Kind {
-        PLAIN(null), SESSION_KEY(null, "--sessionkey", "00:0448ACCBD5A0BFD2"), TLS(false, "--version", "2", "--tls"),
+        // The key of an S7-1200: with one of an S7-1500 the emulator puts the IntegrityId of a DeleteObject
+        // reply before the ReturnValue, which a CPU 1512SP F-1 PN does not (s7commplus _integrity_id_follows_body).
+        PLAIN(null), SESSION_KEY(null, "--sessionkey", "01:BD426B091F08731A"), TLS(false, "--version", "2", "--tls"),
         TLS_BOUNCY_CASTLE(true, "--version", "2", "--tls");
 
         final Boolean bouncyCastle;

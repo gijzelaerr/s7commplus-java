@@ -38,13 +38,14 @@ import org.w3c.dom.NodeList;
  * @param family header "Family"
  * @param userDefinedId header "User-defined ID"
  * @param version header "Version"
- * @param blockType {@code DB}, {@code FB}, {@code FC} or {@code OB} from the object's class
+ * @param blockType {@code DB}, {@code FB}, {@code FC}, {@code OB}, {@code SFB} or {@code SFC}
  * @param dbKind for a data block {@code global}, {@code instance}, {@code udt}, {@code technology_object} or
  *     {@code unknown}
  * @param dbTypeName the FB of an instance DB or the UDT of a typed DB
  * @param dbTypeNumber that FB's or UDT's number
  * @param datablockType the IdentES {@code DatablockType} type as sent, e.g. {@code SharedDB}
  * @param typeInfoRid a data block's type-info RID (attribute 7833)
+ * @param isFailsafe whether it is a block of a safety program
  */
 public record BlockProperties(
         String name,
@@ -67,13 +68,24 @@ public record BlockProperties(
         String dbTypeName,
         Long dbTypeNumber,
         String datablockType,
-        Long typeInfoRid) {
+        Long typeInfoRid,
+        boolean isFailsafe) {
 
     private static final Logger LOG = Logger.getLogger(BlockProperties.class.getName());
 
     public BlockProperties {
         title = Collections.unmodifiableMap(new LinkedHashMap<>(title));
         comment = Collections.unmodifiableMap(new LinkedHashMap<>(comment));
+    }
+
+    /** The properties of a block that is not failsafe. */
+    public BlockProperties(String name, Long number, Long language, Long loadMemory, Long workMemory, Long blockModifiedNs,
+            Long interfaceModifiedNs, Long dataModifiedNs, Long lastLoadedNs, Map<String, String> title,
+            Map<String, String> comment, String author, String family, String userDefinedId, String version, String blockType,
+            String dbKind, String dbTypeName, Long dbTypeNumber, String datablockType, Long typeInfoRid) {
+        this(name, number, language, loadMemory, workMemory, blockModifiedNs, interfaceModifiedNs, dataModifiedNs, lastLoadedNs,
+                title, comment, author, family, userDefinedId, version, blockType, dbKind, dbTypeName, dbTypeNumber, datablockType,
+                typeInfoRid, false);
     }
 
     static final long BLOCK_BLOCK_LANGUAGE = 2523;
@@ -98,7 +110,21 @@ public record BlockProperties(
     static final Map<Long, String> BLOCK_TYPES = Map.of(
             Protocol.Ids.DB_CLASS_RID, "DB", Protocol.Ids.TECHNOLOGY_OBJECT_CLASS_RID, "DB", 2578L, "FB", 2579L, "FC",
             2640L, "OB", // a cyclic-interrupt OB, unverified
-            2647L, "OB"); // a program-cycle OB
+            2647L, "OB", // a program-cycle OB
+            4637L, "OB", 4639L, "OB"); // MC_Servo and MC_Interpolator
+
+    /** The flag of the class of a block of a safety program. */
+    static final long FAILSAFE_CLASS_FLAG = 0x40000000L;
+
+    /**
+     * The type of a block, or null for an object that is none. A system function block or function
+     * has the class of an FB or FC and a RelationId in an area of its own.
+     */
+    static String blockType(long classId, long rid) {
+        String type = BLOCK_TYPES.get(classId);
+        boolean system = "FB".equals(type) && rid >>> 16 == 0x8a20 || "FC".equals(type) && rid >>> 16 == 0x8a21;
+        return system ? "S" + type : type;
+    }
 
     // Language tags of the Windows LCIDs a TIA project is most likely to use ([MS-LCID]).
     private static final Map<Integer, String> LANGUAGE_TAGS = new HashMap<>();
@@ -171,7 +197,7 @@ public record BlockProperties(
     /** Where an attribute's PValue starts, and its header. */
     private record Found(int flags, int datatype, int offset) {}
 
-    private record ObjectAttributes(long classId, Map<Long, Found> attributes) {}
+    private record ObjectAttributes(long classId, long classFlags, Map<Long, Found> attributes) {}
 
     private static final int SCALAR = 0x00;
     private static final int SPARSE = 0x40;
@@ -208,7 +234,7 @@ public record BlockProperties(
         ObjectAttributes object = objectAttributes(reply, relationId);
         Map<Long, Found> a = object.attributes();
         Document identEs = identEs(reply, a.get(BLOCK_IDENT_ES));
-        String blockType = BLOCK_TYPES.get(object.classId());
+        String blockType = blockType(object.classId(), relationId);
         Long number = unsigned(reply, a.get(Protocol.Ids.BLOCK_BLOCK_NUMBER));
         Long typeInfoRid = rid(reply, a.get(DB_TYPE_INFO_RID));
         IdentEs details = identEs(identEs, blockType, typeInfoRid, number);
@@ -233,7 +259,8 @@ public record BlockProperties(
                 details.dbTypeName(),
                 details.dbTypeNumber(),
                 details.datablockType(),
-                typeInfoRid);
+                typeInfoRid,
+                (object.classFlags() & FAILSAFE_CLASS_FLAG) != 0);
     }
 
     static String datablockKind(Map<String, String> datablock, Long typeInfoRid, Long number) {
@@ -338,16 +365,16 @@ public record BlockProperties(
             offset = start + 5;
             Vlq.Decoded classId = Vlq.decodeUInt32(reply, offset);
             offset += classId.consumed();
-            for (int i = 0; i < 2; i++) { // ClassFlags, AttributeId
-                offset += Vlq.decodeUInt32(reply, offset).consumed();
-            }
+            Vlq.Decoded classFlags = Vlq.decodeUInt32(reply, offset);
+            offset += classFlags.consumed();
+            offset += Vlq.decodeUInt32(reply, offset).consumed(); // AttributeId
             while (true) {
                 if (offset >= reply.length) {
                     throw new S7CommPlusException(String.format("EXPLORE reply ends inside object 0x%08X", relationId));
                 }
                 int tag = reply[offset] & 0xff;
                 if (tag == Protocol.Element.TERMINATING_OBJECT) {
-                    return new ObjectAttributes(classId.value(), attributes);
+                    return new ObjectAttributes(classId.value(), classFlags.value(), attributes);
                 }
                 if (tag == Protocol.Element.ATTRIBUTE) {
                     Vlq.Decoded attribute = Vlq.decodeUInt32(reply, offset + 1);
@@ -362,7 +389,7 @@ public record BlockProperties(
                         LOG.warning(String.format(
                                 "Block properties of 0x%08X are partial: attribute %d has flags 0x%02X and datatype 0x%02X",
                                 relationId, attribute.value(), flags, datatype));
-                        return new ObjectAttributes(classId.value(), attributes);
+                        return new ObjectAttributes(classId.value(), classFlags.value(), attributes);
                     }
                     RawValues.Decoded value;
                     try {
@@ -382,7 +409,7 @@ public record BlockProperties(
                         // an object inside the block that cannot be read hides the rest of the block
                         LOG.warning(String.format("Block properties of 0x%08X are partial: an object inside it is unreadable: %s",
                                 relationId, e.getMessage()));
-                        return new ObjectAttributes(classId.value(), attributes);
+                        return new ObjectAttributes(classId.value(), classFlags.value(), attributes);
                     }
                 } else {
                     offset++; // an element this parser does not read

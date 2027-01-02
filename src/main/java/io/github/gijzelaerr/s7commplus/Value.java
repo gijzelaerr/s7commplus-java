@@ -36,7 +36,7 @@ public interface Value {
         }
     }
 
-    /** Flags {@code 0x10}: a count and fixed-size elements, kept as their bytes. */
+    /** Flags {@code 0x10}, {@code 0x20} or {@code 0x90}: a count and fixed-size elements, kept as their bytes. */
     record Array(int datatype, byte[] elements) implements Value {
         public Array {
             elements = elements.clone();
@@ -133,12 +133,12 @@ public interface Value {
 
     /**
      * Decodes a scalar value (flags {@code 0x00} or {@code 0x80}), a fixed-size array or an array
-     * of BLOBs (flags {@code 0x10} or {@code 0x90}), or a sparse array of BLOBs or WSTRINGs (flags
+     * of BLOBs (flags {@code 0x10}, {@code 0x20} or {@code 0x90}), or a sparse array of BLOBs or WSTRINGs (flags
      * {@code 0x40}).
      */
     static Value decode(ByteReader in) throws DecodeException {
         int flags = in.peek();
-        if (flags == 0x10 || flags == 0x90) {
+        if (flags == 0x10 || flags == 0x20 || flags == 0x90) { // 0x20: an S7-1500 sends its project languages so
             in.u8();
             int datatype = in.u8();
             if (datatype == DataType.BLOB) {

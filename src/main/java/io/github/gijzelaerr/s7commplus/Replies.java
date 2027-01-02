@@ -242,15 +242,16 @@ public final class Replies {
                     offset += 4;
                     Vlq.Decoded classId = Vlq.decodeUInt32(reply, offset);
                     offset += classId.consumed();
+                    Vlq.Decoded classFlags = Vlq.decodeUInt32(reply, offset);
+                    offset += classFlags.consumed();
                     offset += Vlq.decodeUInt32(reply, offset).consumed();
-                    offset += Vlq.decodeUInt32(reply, offset).consumed();
-                    stack.push(new Object[] {rid, classId.value(), "", null, null, false, false});
+                    stack.push(new Object[] {rid, classId.value(), "", null, null, false, false, classFlags.value()});
                 } else if (tag == Protocol.Element.TERMINATING_OBJECT) {
                     offset++;
                     if (!stack.isEmpty()) {
                         Object[] o = stack.pop();
                         objects.add(new Client.ProgramObject((Long) o[0], (Long) o[1], (String) o[2], (Long) o[3], (Long) o[4],
-                                (Boolean) o[5], (Boolean) o[6]));
+                                (Boolean) o[5], (Boolean) o[6], (Long) o[7]));
                     }
                 } else if (tag == Protocol.Element.ATTRIBUTE) {
                     offset++;

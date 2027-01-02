@@ -296,6 +296,15 @@ public final class TypeInfoTree {
         }
     }
 
+    /** The members of a type from its vartype and varname lists, each from its first block on. */
+    static PObject type(long relationId, byte[] vartypes, byte[] varnames) throws DecodeException {
+        PObject type = new PObject();
+        type.relationId = relationId;
+        type.vartypes = parseVartypeList(new Cursor(vartypes, 0));
+        type.varnames = parseVarnameList(new Cursor(varnames, 0));
+        return type;
+    }
+
     private static List<String> parseVarnameList(Cursor in) throws DecodeException {
         List<String> names = new ArrayList<>();
         while (true) {
@@ -669,13 +678,14 @@ public final class TypeInfoTree {
         return result;
     }
 
-    private record Frame(Node node, String names, String accessIds, long opt, long nonopt, List<Tag.Dimension> dims) {}
+    private record Frame(Node node, String names, String accessIds, long opt, long nonopt, List<Tag.Dimension> dims,
+            VartypeElement declared) {}
 
     private static void walk(Node start, String names0, String ids0, long opt0, long nonopt0, List<Tag.Dimension> dims0,
             List<Tag> result) {
         // Iterative depth-first walk in child order, so a deep tree cannot overflow the stack.
         Deque<Frame> stack = new ArrayDeque<>();
-        stack.push(new Frame(start, names0, ids0, opt0, nonopt0, dims0));
+        stack.push(new Frame(start, names0, ids0, opt0, nonopt0, dims0, null));
         while (!stack.isEmpty()) {
             Frame f = stack.pop();
             Node node = f.node();
@@ -704,6 +714,7 @@ public final class TypeInfoTree {
                 dims = new ArrayList<>(dims);
                 dims.addAll(arrayDimensions(node.vte));
             }
+            VartypeElement declared = f.declared() != null ? f.declared() : node.vte; // the block's own member
             long opt = f.opt();
             long nonopt = f.nonopt();
             if (!node.children.isEmpty()) {
@@ -725,7 +736,7 @@ public final class TypeInfoTree {
                         childOpt += child.arrayOffsetOpt;
                         childNonopt += child.arrayOffsetNonopt;
                     }
-                    stack.push(new Frame(child, names, ids, childOpt, childNonopt, dims));
+                    stack.push(new Frame(child, names, ids, childOpt, childNonopt, dims, declared));
                 }
                 continue;
             }
@@ -757,7 +768,8 @@ public final class TypeInfoTree {
                 nonoptBit = node.arrayBitOffsetNonopt;
             }
             result.add(new Tag(names, ids, node.softdatatype, optAddress, optBit, nonoptAddress, nonoptBit,
-                    vte == null ? 0 : vte.symbolCrc, dims, vte == null ? 0 : vte.offsetInfo.unspecified1));
+                    vte == null ? 0 : vte.symbolCrc, dims, vte == null ? 0 : vte.offsetInfo.unspecified1,
+                    declared == null ? new Tag.DeclaredFlags(0, 0) : new Tag.DeclaredFlags(declared.attributeFlags, declared.bitOffsetFlags)));
         }
     }
 }

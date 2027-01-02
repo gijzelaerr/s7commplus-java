@@ -831,7 +831,7 @@ public final class Connection implements AutoCloseable {
         return 4 + 14 + (usesIntegrityId() ? 5 : 0) + (sessionKey != null ? 33 : 0) + 4;
     }
 
-    private boolean usesIntegrityId() {
+    boolean usesIntegrityId() {
         return withIntegrityId && (protocolVersion >= Protocol.V2 || sessionKey != null);
     }
 
@@ -1020,15 +1020,15 @@ public final class Connection implements AutoCloseable {
 
     /**
      * Whether a SessionKey reply carries its IntegrityId after the body rather than before it
-     * (s7commplus {@code _integrity_id_follows_body}): every PLCSIM reply, GetVarSubstreamed on
-     * both real families, the S7-1500's write-class replies, and an S7-1200's CreateObject,
+     * (s7commplus {@code _integrity_id_follows_body}): every PLCSIM reply, GetVarSubstreamed and
+     * SetVarSubstreamed on both real families, the S7-1500's write-class replies, and an S7-1200's CreateObject,
      * SetMultiVariables and SetVariable replies.
      */
     static boolean integrityIdFollowsBody(KeyFamily family, int function) {
         if (family == KeyFamily.PLCSIM) {
             return true;
         }
-        if (function == Protocol.Function.GET_VAR_SUBSTREAMED) {
+        if (function == Protocol.Function.GET_VAR_SUBSTREAMED || function == Protocol.Function.SET_VAR_SUBSTREAMED) {
             return true;
         }
         if (family == KeyFamily.S7_1500) {
